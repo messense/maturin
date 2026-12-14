@@ -94,17 +94,7 @@ impl SDistWriter {
             metadata24.get_version_escaped()
         ));
 
-        // Stream into a temporary file in the same directory and persist atomically in
-        // `finish()` so an error never leaves a truncated/corrupt archive behind.
-        // Request `0o666` on Unix so `open(2)` applies the process umask (matching
-        // `File::create`, typically yielding `0o644`) instead of `NamedTempFile`'s `0o600`.
-        let mut temp_builder = tempfile::Builder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            temp_builder.permissions(std::fs::Permissions::from_mode(0o666));
-        }
-        let temp_file = temp_builder.tempfile_in(&out_dir_norm)?;
+        let temp_file = super::util::archive_tempfile(&out_dir_norm)?;
         let enc = GzEncoder::new(BufWriter::new(temp_file), Compression::default());
         let mut tar = tar::Builder::new(enc);
         tar.mode(tar::HeaderMode::Deterministic);

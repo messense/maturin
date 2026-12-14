@@ -1,11 +1,24 @@
 use std::io::Error as IoError;
 use std::io::Write;
+use std::path::Path;
 
 use anyhow::Result;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::Digest as _;
 use sha2::Sha256;
+
+/// Write beside the destination so `finish` can publish the archive atomically.
+pub(super) fn archive_tempfile(out_dir: &Path) -> Result<tempfile::NamedTempFile, IoError> {
+    let builder = &mut tempfile::Builder::new();
+    // Match `File::create` and let the umask apply instead of forcing 0o600.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    builder.tempfile_in(out_dir)
+}
 
 pub(super) struct StreamSha256<'a, W> {
     hasher: Sha256,

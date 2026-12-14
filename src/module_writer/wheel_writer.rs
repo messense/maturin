@@ -9,6 +9,7 @@ use anyhow::Context as _;
 use anyhow::Result;
 use fs_err::File;
 use path_slash::PathBufExt as _;
+use same_file::Handle;
 use tracing::debug;
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
@@ -22,7 +23,9 @@ use super::util::StreamSha256;
 
 /// A glorified zip builder, mostly useful for writing the record file of a wheel
 pub struct WheelWriter {
-    zip: ZipWriter<File>,
+    zip: ZipWriter<tempfile::NamedTempFile>,
+    path: PathBuf,
+    outputs: Vec<Handle>,
     record: BTreeMap<PathBuf, (String, u64)>,
     file_options: SimpleFileOptions,
 }
@@ -35,21 +38,27 @@ impl ModuleWriterInternal for WheelWriter {
         let options = self
             .file_options
             .unix_permissions(default_permission(source.executable()));
+        // Include globs may cover the output directory. Compare the opened
+        // file before creating a ZIP entry, including hard links and symlinks.
+        let mut file;
+        let mut bytes;
+        let reader: &mut dyn io::Read = match &source {
+            ArchiveSource::Generated(source) => {
+                bytes = source.data.as_slice();
+                &mut bytes
+            }
+            ArchiveSource::File(source) => {
+                file = Handle::from_file(File::open(&source.path)?.into_file())?;
+                if self.outputs.contains(&file) {
+                    return Ok(());
+                }
+                file.as_file_mut()
+            }
+        };
         self.zip.start_file_from_path(target, options)?;
         let mut writer = StreamSha256::new(&mut self.zip);
-
-        match source {
-            ArchiveSource::Generated(source) => io::copy(&mut source.data.as_slice(), &mut writer),
-            ArchiveSource::File(source) => {
-                let mut file = File::options()
-                    .read(true)
-                    .open(&source.path)
-                    .with_context(|| format!("Failed to open file {:?}", source.path))?;
-
-                io::copy(&mut file, &mut writer)
-            }
-        }
-        .with_context(|| format!("Failed to write to zip archive for {target:?}"))?;
+        io::copy(reader, &mut writer)
+            .with_context(|| format!("Failed to write to zip archive for {target:?}"))?;
 
         let (hash, length) = writer.finalize()?;
         self.record.insert(target.to_path_buf(), (hash, length));
@@ -73,10 +82,16 @@ impl WheelWriter {
             tag
         ));
 
-        let file = File::create(wheel_path)?;
+        let file = super::util::archive_tempfile(wheel_dir)?;
+        let mut outputs = vec![Handle::from_file(file.as_file().try_clone()?)?];
+        if wheel_path.try_exists()? {
+            outputs.push(Handle::from_path(&wheel_path)?);
+        }
 
         let builder = WheelWriter {
             zip: ZipWriter::new(file),
+            path: wheel_path,
+            outputs,
             record: BTreeMap::new(),
             file_options,
         };
@@ -123,7 +138,11 @@ impl WheelWriter {
         )?;
 
         let file = self.zip.finish()?;
-        Ok(file.into_path())
+        drop(self.outputs);
+        file.persist(&self.path)
+            .map_err(|err| err.error)
+            .with_context(|| format!("Failed to write wheel {}", self.path.display()))?;
+        Ok(self.path)
     }
 }
 
@@ -146,6 +165,21 @@ mod tests {
     use crate::Metadata24;
 
     use super::WheelWriter;
+
+    #[test]
+    fn abandoned_wheel_does_not_create_or_replace_output() -> anyhow::Result<()> {
+        let metadata = Metadata24::new("dummy".into(), Version::new([1, 0]));
+        let dir = TempDir::new()?;
+        let new_writer =
+            || WheelWriter::new("py3-none-any", dir.path(), &metadata, Default::default());
+        drop(new_writer()?);
+        assert!(dir.path().read_dir()?.next().is_none());
+        let path = new_writer()?.finish(&metadata.get_dist_info_dir())?;
+        let previous = fs_err::read(&path)?;
+        drop(new_writer()?);
+        assert_eq!(fs_err::read(path)?, previous);
+        Ok(())
+    }
 
     #[test]
     fn wheel_writer_no_compression() -> Result<(), Box<dyn std::error::Error>> {
