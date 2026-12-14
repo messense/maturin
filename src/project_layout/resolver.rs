@@ -403,7 +403,7 @@ impl ProjectResolver {
     }
 
     #[instrument(skip_all)]
-    fn resolve_cargo_metadata(
+    pub(crate) fn resolve_cargo_metadata(
         manifest_path: &Path,
         cargo_options: &CargoOptions,
     ) -> Result<Metadata> {

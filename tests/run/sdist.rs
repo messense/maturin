@@ -3104,3 +3104,74 @@ fn sdist_excludes_previous_archive_for_cwd_relative_and_brace_out_dirs() {
         );
     }
 }
+
+#[test]
+fn sdist_includes_path_dependencies_enabled_by_conditional_features() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = temp_dir.path();
+    fs_err::create_dir_all(root.join("src")).unwrap();
+    fs_err::create_dir_all(root.join("helper/src")).unwrap();
+    fs_err::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+    fs_err::write(root.join("helper/src/lib.rs"), "").unwrap();
+    fs_err::write(
+        root.join("helper/Cargo.toml"),
+        "[package]\nname = 'helper'\nversion = '0.1.0'\nedition = '2021'\n",
+    )
+    .unwrap();
+    fs_err::write(
+        root.join("Cargo.toml"),
+        indoc! {r#"
+            [package]
+            name = "conditional"
+            version = "0.1.0"
+            edition = "2021"
+            [dependencies]
+            helper = { path = "helper", optional = true }
+        "#},
+    )
+    .unwrap();
+    fs_err::write(
+        root.join("pyproject.toml"),
+        indoc! {r#"
+            [build-system]
+            requires = ["maturin>=1.0,<2"]
+            build-backend = "maturin"
+            [tool.maturin]
+            bindings = "bin"
+            features = [{ feature = "helper", python-version = ">=3.7" }]
+        "#},
+    )
+    .unwrap();
+    let options = BuildOptions {
+        cargo: CargoOptions {
+            manifest_path: Some(root.join("Cargo.toml")),
+            ..Default::default()
+        },
+        output: OutputOptions {
+            out: Some(root.join("dist")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let context = options
+        .into_build_context()
+        .sdist_only(true)
+        .build()
+        .unwrap();
+    // `build --sdist` builds wheels from this archive for every interpreter.
+    let sdist = BuildOrchestrator::new(&context)
+        .build_source_distribution()
+        .unwrap()
+        .unwrap();
+    let archive = fs_err::File::open(sdist.path).unwrap();
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(archive));
+    let files: BTreeSet<_> = archive
+        .entries()
+        .unwrap()
+        .map(|entry| entry.unwrap().path().unwrap().into_owned())
+        .collect();
+    assert!(
+        files.contains(Path::new("conditional-0.1.0/helper/Cargo.toml")),
+        "{files:?}"
+    );
+}

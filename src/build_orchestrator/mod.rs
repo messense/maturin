@@ -220,8 +220,37 @@ impl<'a> BuildOrchestrator<'a> {
 
         match self.context.project.pyproject_toml.as_ref() {
             Some(pyproject) => {
+                // `build --sdist` and `publish` unpack this archive before
+                // selecting a wheel's interpreter. Include local dependencies
+                // that any conditional feature can enable.
+                let mut expanded;
+                let project = &self.context.project;
+                let project = if !project.conditional_features.is_empty()
+                    && project.cargo_metadata.packages.iter().any(|pkg| {
+                        pkg.source.is_none()
+                            && pkg.dependencies.iter().any(|dep| dep.path.is_some())
+                    }) {
+                    expanded = project.clone();
+                    let options = &mut expanded.cargo_options;
+                    options.target = None;
+                    options.features.extend(
+                        project
+                            .conditional_features
+                            .iter()
+                            .map(|f| f.feature.clone()),
+                    );
+                    expanded.cargo_metadata =
+                        crate::project_layout::ProjectResolver::resolve_cargo_metadata(
+                            &project.manifest_path,
+                            options,
+                        )?
+                        .into();
+                    &expanded
+                } else {
+                    project
+                };
                 let sdist_path = source_distribution(
-                    &self.context.project,
+                    project,
                     &self.context.artifact,
                     pyproject,
                     self.excludes(Format::Sdist)?,
