@@ -679,17 +679,14 @@ fn filter_cargo_targets(
                             .all(|f| resolved_features.contains(f))
                 }
             }
-            _ => target.crate_types.contains(&CrateType::CDyLib),
+            _ => target.is_cdylib(),
         })
         .cloned()
         .collect();
     if targets.is_empty() && !bridge.is_bin() {
         // No `crate-type = ["cdylib"]` in `Cargo.toml`; try compiling a lib target with `--crate-type cdylib`.
         let lib_target = root_pkg.targets.iter().find(|target| {
-            target
-                .crate_types
-                .iter()
-                .any(|crate_type| crate::artifact::LIB_CRATE_TYPES.contains(crate_type))
+            target.is_lib() || target.is_rlib() || target.is_dylib() || target.is_staticlib()
         });
         if let Some(target) = lib_target {
             targets.push(target.clone());
@@ -1100,6 +1097,20 @@ mod tests {
             "workspace_root": "/ws"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn legacy_library_selection_ignores_cdylib_examples() {
+        let metadata = synthetic_metadata_with_targets(
+            serde_json::json!([
+                {"name":"sample", "kind":["example"], "crate_types":["cdylib"], "src_path":"examples/sample.rs"},
+                {"name":"ext", "kind":["cdylib"], "crate_types":["cdylib"], "src_path":"src/lib.rs"}
+            ]),
+            &[],
+        );
+        let targets = select_compile_targets(&metadata, &BridgeModel::Cffi, None).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].name, "ext");
     }
 
     #[test]
