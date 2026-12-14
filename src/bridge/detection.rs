@@ -629,6 +629,16 @@ fn unique_node_by_version<'a>(
     }
 }
 
+/// Cargo before 1.77 reports `name version (source)` instead of a package
+/// spec. Keep the source-qualified ID where Cargo supports it.
+fn root_package_spec(root: &cargo_metadata::Package) -> String {
+    if root.id.repr.contains(' ') {
+        format!("{}@{}", root.name, root.version)
+    } else {
+        root.id.repr.clone()
+    }
+}
+
 /// Collect the bindings crates in the root package's dependency graph and
 /// their active features as resolved by `cargo tree`, i.e. with features
 /// resolved for the root package only instead of unified across the workspace.
@@ -643,6 +653,9 @@ fn scoped_dependency_features(
     cmd.arg("tree")
         .arg("--manifest-path")
         .arg(root_package.manifest_path.as_std_path())
+        // A workspace manifest alone selects all its default members.
+        .arg("--package")
+        .arg(root_package_spec(root_package))
         .args([
             "--edges",
             "normal,build,dev",
@@ -851,6 +864,15 @@ mod tests {
             "doctest": false,
             "test": false,
         }])
+    }
+
+    #[test]
+    fn scoped_package_spec_accepts_pre_177_metadata() {
+        let mut meta = synthetic_metadata(cdylib_targets(), vec![]);
+        let root = &mut meta.packages[0];
+        assert_eq!(root_package_spec(root), "path+file:///demo#my-ext@0.1.0");
+        root.id.repr = "my-ext 0.1.0 (path+file:///demo)".into();
+        assert_eq!(root_package_spec(root), "my-ext@0.1.0");
     }
 
     #[test]
