@@ -2,6 +2,16 @@ use crate::target::Target;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
+/// Recognize CPython and PyPy runtimes consistently in the manylinux/musllinux
+/// policy checks and the list of libraries to graft.
+pub(super) fn is_elf_libpython(name: &str) -> bool {
+    static ELF_PYTHON: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^lib(?:python3(?:\.\d+[dmut]*)?|pypy3(?:\.\d+)?-c)\.so(?:\.\d+)*$")
+            .unwrap()
+    });
+    ELF_PYTHON.is_match(super::repair::leaf_filename(name))
+}
+
 /// Get sysroot path from target C compiler
 ///
 /// Currently only gcc is supported, clang doesn't have a `--print-sysroot` option

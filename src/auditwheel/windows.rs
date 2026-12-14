@@ -154,33 +154,16 @@ fn is_api_set_dll(name: &str) -> bool {
 
 /// Check if a DLL name matches the Python runtime DLL pattern.
 ///
-/// Matches CPython (`python311.dll`, `python313t.dll`, `python312_d.dll`)
+/// Matches CPython (`python311.dll`, `python313t.dll`, `python312_d.dll`, MinGW `libpython3.9.dll`)
 /// and PyPy (`libpypy39-c.dll`) interpreter DLLs that should never be bundled.
 fn is_python_dll(name: &str) -> bool {
-    // CPython: python followed by digits, optional 't' (free-threaded),
-    // optional '_d' (debug), then '.dll'
-    if let Some(rest) = name.strip_prefix("python") {
-        let rest = rest.as_bytes();
-        let mut i = 0;
-        while i < rest.len() && rest[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == 0 {
-            return false;
-        }
-        if i < rest.len() && rest[i] == b't' {
-            i += 1;
-        }
-        if i + 1 < rest.len() && rest[i] == b'_' && rest[i + 1] == b'd' {
-            i += 2;
-        }
-        return rest[i..] == *b".dll";
-    }
-    // PyPy: libpypy followed by version, then '-c.dll'
-    if let Some(rest) = name.strip_prefix("libpypy") {
-        return rest.ends_with("-c.dll");
-    }
-    false
+    static PYTHON_DLL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"^(?:(?:python[0-9]+|libpython3(?:\.[0-9]+)?)t?(?:_d)?|libpypy.*-c)\.dll$",
+        )
+        .unwrap()
+    });
+    PYTHON_DLL.is_match(name)
 }
 
 /// Check if a DLL is a PyPy runtime dependency that ships with the PyPy distribution.
@@ -471,6 +454,10 @@ mod tests {
         assert!(is_python_dll("python313t.dll"));
         assert!(is_python_dll("python312_d.dll"));
         assert!(is_python_dll("python313t_d.dll"));
+        assert!(is_python_dll("libpython3.dll"));
+        assert!(is_python_dll("libpython3.13t.dll"));
+        assert!(!is_python_dll("libpython3.9.dll.a"));
+        assert!(!is_python_dll("libpython3.helper.dll"));
         assert!(is_python_dll("libpypy39-c.dll"));
         assert!(!is_python_dll("pythoncom.dll"));
         assert!(!is_python_dll("python3_bindings.dll"));

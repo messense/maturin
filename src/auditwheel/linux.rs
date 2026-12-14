@@ -7,7 +7,7 @@
 //! auditing, external dependency discovery via lddtree, versioned symbol
 //! checking, and binary patching via `patchelf` (SONAME, DT_NEEDED, RPATH).
 
-use super::audit::{get_sysroot_path, relpath};
+use super::audit::{get_sysroot_path, is_elf_libpython, relpath};
 use super::musllinux::host_musl_version;
 use super::policy::{MANYLINUX_POLICIES, MUSLLINUX_POLICIES, Policy};
 use super::repair::{AuditResult, AuditedArtifact, GraftedLib, PatchKind, WheelRepairer};
@@ -18,18 +18,13 @@ use anyhow::{Context, Result, bail};
 use fs_err::File;
 use goblin::elf::{Elf, sym::STB_WEAK, sym::STT_FUNC};
 use lddtree::Library;
-use once_cell::sync::Lazy;
 use path_slash::PathExt as _;
-use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tracing::debug;
-
-pub(crate) static IS_LIBPYTHON: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^libpython3\.\d+m?u?t?\.so\.\d+\.\d+$").unwrap());
 
 /// Returns `true` if the given shared-library name is a dynamic linker
 /// (e.g. `ld-linux-x86-64.so.2`, `ld64.so.2`, `ld-musl-*.so.1`).
@@ -212,7 +207,7 @@ fn policy_is_satisfied(
             continue;
         }
         if !policy.lib_whitelist.contains(dep) {
-            if allow_linking_libpython && IS_LIBPYTHON.is_match(dep) {
+            if allow_linking_libpython && is_elf_libpython(dep) {
                 continue;
             }
             offending_libs.insert(dep.clone());
@@ -227,7 +222,7 @@ fn policy_is_satisfied(
     }
     for library in versioned_libraries {
         if !policy.lib_whitelist.contains(&library.name) {
-            if allow_linking_libpython && IS_LIBPYTHON.is_match(&library.name) {
+            if allow_linking_libpython && is_elf_libpython(&library.name) {
                 continue;
             }
             offending_libs.insert(library.name.clone());
@@ -290,7 +285,7 @@ fn policy_is_satisfied(
     // Always reject libpython when not allowed, even if other external libraries are also linked.
     let offenders: Vec<String> = offending_libs.into_iter().collect();
     if !allow_linking_libpython
-        && let Some(lib) = offenders.iter().find(|lib| IS_LIBPYTHON.is_match(lib))
+        && let Some(lib) = offenders.iter().find(|lib| is_elf_libpython(lib))
     {
         return Err(AuditWheelError::LinksLibPythonError(lib.clone()));
     }
@@ -355,7 +350,7 @@ fn auditwheel_rs(
         && let Some(lib) = deps
             .iter()
             .chain(versioned_libraries.iter().map(|l| &l.name))
-            .find(|lib| IS_LIBPYTHON.is_match(lib))
+            .find(|lib| is_elf_libpython(lib))
     {
         return Err(AuditWheelError::LinksLibPythonError(lib.clone()));
     }
@@ -737,10 +732,24 @@ fn get_policy_and_libs(
                     "Error repairing wheel for manylinux/musllinux compliance".to_string()
                 }
             })?;
+        // lddtree includes indirect dependencies. Check them before excluding
+        // the interpreter's runtime from the libraries bundled in the wheel.
+        if !allow_linking_libpython
+            && let Some(runtime) = external_libs.iter().find(|lib| is_elf_libpython(&lib.name))
+        {
+            let link = match external_libs
+                .iter()
+                .find(|lib| lib.needed.contains(&runtime.name))
+            {
+                Some(helper) => format!("{} via {}", runtime.name, helper.name),
+                None => runtime.name.clone(),
+            };
+            return Err(AuditWheelError::LinksLibPythonError(link).into());
+        }
         if allow_linking_libpython {
             external_libs
                 .into_iter()
-                .filter(|lib| !IS_LIBPYTHON.is_match(&lib.name))
+                .filter(|lib| !is_elf_libpython(&lib.name))
                 .collect()
         } else {
             external_libs
@@ -1283,17 +1292,22 @@ edition = "2021"
             assert!(!super::is_dynamic_linker(regular), "{regular}");
         }
 
-        // IS_LIBPYTHON covers Python <=3.7 m/u ABI flags and 3.13+ free-threaded t flag
+        // Include Python <=3.7 m/u ABI flags and the 3.13+ free-threaded t flag.
         for py in [
+            "libpython3.so",
             "libpython3.7m.so.1.0",
             "libpython3.7mu.so.1.0",
             "libpython3.12.so.1.0",
             "libpython3.13t.so.1.0",
         ] {
-            assert!(super::IS_LIBPYTHON.is_match(py), "{py}");
+            assert!(super::is_elf_libpython(py), "{py}");
         }
-        for non_py in ["libpython3.so", "libfoo.so.1", "my_libpython3.12.so.1.0"] {
-            assert!(!super::IS_LIBPYTHON.is_match(non_py), "{non_py}");
+        for non_py in [
+            "libpython3.so.debug",
+            "libfoo.so.1",
+            "my_libpython3.12.so.1.0",
+        ] {
+            assert!(!super::is_elf_libpython(non_py), "{non_py}");
         }
     }
 
@@ -1614,6 +1628,55 @@ edition = "2021"
             matches!(err, super::AuditWheelError::DependencyAnalysisError(_)),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[test]
+    fn repair_checks_indirect_python_linkage_without_grafting_the_runtime() {
+        use crate::PlatformTag;
+        use crate::artifact::{BuildArtifact, CargoOutputState};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        let artifact = BuildArtifact {
+            path: dir.path().join("runner"),
+            import_lib_path: None,
+            debuginfo_path: None,
+            linked_paths: Vec::new(),
+            thin_artifacts: Vec::new(),
+            staging: CargoOutputState::NotStaged,
+        };
+        let helper = "libhelper.so";
+        fs_err::write(
+            &artifact.path,
+            build_synthetic_elf64(false, 62, &[helper], &[], false),
+        )
+        .unwrap();
+        let audit = |allow_linking_libpython| {
+            super::get_policy_and_libs(
+                &artifact,
+                Some(PlatformTag::manylinux2014()),
+                &target,
+                vec![dir.path().to_path_buf()],
+                allow_linking_libpython,
+            )
+        };
+        for runtime in ["libpython3.so", "libpython3.13d.so.1.0", "libpypy3.11-c.so"] {
+            fs_err::write(
+                dir.path().join(helper),
+                build_synthetic_elf64(false, 62, &[runtime], &[], false),
+            )
+            .unwrap();
+            fs_err::write(
+                dir.path().join(runtime),
+                build_synthetic_elf64(false, 62, &[], &[], false),
+            )
+            .unwrap();
+            let err = format!("{:#}", audit(false).unwrap_err());
+            assert!(err.contains(&format!("{runtime} via {helper}")), "{err}");
+            let (_, libs) = audit(true).unwrap();
+            let names: Vec<_> = libs.iter().map(|lib| lib.name.as_str()).collect();
+            assert_eq!(names, [helper], "embedding must not graft {runtime}");
+        }
     }
 
     #[test]

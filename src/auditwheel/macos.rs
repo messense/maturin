@@ -312,7 +312,8 @@ fn is_system_library(path: &Path, sysroot: &Path) -> bool {
     s.starts_with("/usr/lib/") || s.starts_with("/System/")
 }
 
-/// Check if a library name refers to libpython or Python.framework, which should never be bundled.
+/// Check if a library name refers to libpython, the PyPy runtime, or Python.framework,
+/// which should never be bundled.
 ///
 /// This catches both:
 /// - Traditional libpython: `/usr/local/lib/libpython3.12.dylib`, `@rpath/libpython3.10.dylib`
@@ -334,10 +335,12 @@ fn is_libpython(name: &str) -> bool {
     // Check for traditional libpython dylib (e.g. libpython3.12.dylib, libpython3.13t.dylib, libpython3.dylib)
     let leaf = leaf_filename(name);
     if let Some(rest) = leaf.strip_prefix("libpython3") {
-        rest.starts_with('.') || rest.starts_with("t.") || rest.starts_with("d.")
-    } else {
-        false
+        return rest.starts_with('.') || rest.starts_with("t.") || rest.starts_with("d.");
     }
+    static PYPY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^libpypy3(?:\.\d+)?-c(?:\.\d+)*\.dylib$").unwrap()
+    });
+    PYPY.is_match(leaf)
 }
 
 /// Decide whether a dependency should be bundled or ignored.
@@ -563,6 +566,8 @@ mod tests {
         assert!(is_libpython("libpython3.12.dylib"));
         assert!(is_libpython("/usr/local/lib/libpython3.11.dylib"));
         assert!(is_libpython("@rpath/libpython3.10.dylib"));
+        assert!(is_libpython("@rpath/libpypy3-c.dylib"));
+        assert!(!is_libpython("@rpath/libpypy3-helper.dylib"));
         // Python.framework (macOS framework-style Python)
         assert!(is_libpython(
             "/Library/Frameworks/Python.framework/Versions/3.14/Python"
