@@ -30,12 +30,16 @@ impl From<ResolvedTarget> for CompileTarget {
 /// Match the complete list before applying CLI overrides. Cargo target indices
 /// distinguish a bin and library with the same name, but identify a library
 /// listed under two of its crate types as a duplicate.
+///
+/// An sdist enables every Cargo feature to collect optional sources, so a
+/// PyO3 dependency there doesn't mean a binary needs explicit bindings.
 pub(crate) fn resolve_targets(
     metadata: &Metadata,
     deps: &CrateDependencies,
     targets: &[CargoTarget],
     cli: Option<Bindings>,
     project: Option<Bindings>,
+    sdist_only: bool,
 ) -> Result<Vec<ResolvedTarget>> {
     let root = metadata
         .root_package()
@@ -95,7 +99,7 @@ pub(crate) fn resolve_targets(
     for (index, local) in selected {
         let target = &root.targets[index];
         let bindings = if target.is_bin() {
-            local
+            local.or(sdist_only.then_some(Bindings::Bin))
         } else {
             if cli.is_none() && project == Some(Bindings::Bin) {
                 bail!(
@@ -385,7 +389,7 @@ mod tests {
             target("ext", Some(Kind::Lib), None),
         ];
         let resolve = |targets: &[CargoTarget], cli, project| {
-            resolve_targets(&metadata, &deps, targets, cli, project)
+            resolve_targets(&metadata, &deps, targets, cli, project, false)
         };
         // Maturin builds a plain lib as a cdylib, even with bins present.
         assert_eq!(
@@ -425,7 +429,7 @@ mod tests {
             target("util", None, Some(Bin)),
         ];
         for _ in 0..2 {
-            let all = resolve_targets(&metadata, &deps, &entries, None, None).unwrap();
+            let all = resolve_targets(&metadata, &deps, &entries, None, None, false).unwrap();
             assert!(all[0].bridge.is_pyo3_crate(PyO3Crate::PyO3));
             assert!(all[0].bridge.has_stable_abi());
             assert!(all[1].bridge.is_bin());
@@ -434,12 +438,12 @@ mod tests {
             assert_eq!(all[2].bridge, BridgeModel::Bin(None));
             entries.reverse();
         }
-        let bins = resolve_targets(&metadata, &deps, &entries, Some(Bin), None).unwrap();
+        let bins = resolve_targets(&metadata, &deps, &entries, Some(Bin), None, false).unwrap();
         assert!(bins[0].bridge.is_pyo3_crate(PyO3Crate::PyO3Ffi));
         assert_eq!(bins[1].bridge, BridgeModel::Bin(None));
         // Depending on PyO3 doesn't tell whether a binary embeds Python.
         entries[1].bindings = None;
-        let err = resolve_targets(&metadata, &deps, &entries, Some(Bin), None).unwrap_err();
+        let err = resolve_targets(&metadata, &deps, &entries, Some(Bin), None, false).unwrap_err();
         let message = format!("{err:#}");
         assert!(
             message.contains("`cli`") && message.contains("bindings = \"bin\""),
@@ -453,7 +457,7 @@ mod tests {
         let deps = CrateDependencies::resolve(&metadata, &CargoOptions::default()).unwrap();
         for (name, binding) in [("ext", Bin), ("cli", Cffi), ("cli", UniFfi), ("cli", PyO3)] {
             let entries = [target(name, None, Some(binding))];
-            let err = resolve_targets(&metadata, &deps, &entries, None, None).unwrap_err();
+            let err = resolve_targets(&metadata, &deps, &entries, None, None, false).unwrap_err();
             assert!(err.to_string().contains(name), "{err:#}");
             assert!(format!("{err:#}").contains(binding.as_str()), "{err:#}");
         }
@@ -478,7 +482,7 @@ mod tests {
             ),
         ]);
         let validate = |entries: &[CargoTarget]| {
-            let targets = resolve_targets(&metadata, &deps, entries, None, None).unwrap();
+            let targets = resolve_targets(&metadata, &deps, entries, None, None, false).unwrap();
             targets
                 .iter()
                 .try_for_each(|t| validate_binding_features(&t.target, &t.bridge, &features))
@@ -514,11 +518,11 @@ mod tests {
             (target("sample", Some(Kind::Bin), None), "sample"),
             (target("other", None, None), "other"),
         ] {
-            let err =
-                resolve_targets(&metadata, &deps, &[lib.clone(), other], None, None).unwrap_err();
+            let err = resolve_targets(&metadata, &deps, &[lib.clone(), other], None, None, false)
+                .unwrap_err();
             assert!(err.to_string().contains(message), "{err:#}");
         }
-        let both = resolve_targets(&metadata, &deps, &[bin, lib], None, None).unwrap();
+        let both = resolve_targets(&metadata, &deps, &[bin, lib], None, None, false).unwrap();
         assert_eq!(both[0].bridge, BridgeModel::Cffi);
         assert_eq!(both[1].bridge, BridgeModel::Bin(None));
     }

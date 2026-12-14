@@ -144,6 +144,58 @@ fn pep517_sdist_collects_optional_features_without_enabling_them_for_linking() -
     Ok(())
 }
 
+// `write-sdist` enables every feature, including a PyO3 dependency that no
+// wheel of this project enables.
+#[test]
+fn pep517_sdist_accepts_binaries_without_bindings() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let package = tmp.path().join("project");
+    fs::create_dir_all(package.join("src/bin"))?;
+    fs::write(
+        package.join("Cargo.toml"),
+        indoc::indoc! {r#"
+            [package]
+            name = "optional-pyo3"
+            version = "0.1.0"
+            edition = "2021"
+            [lib]
+            name = "optional_pyo3"
+            crate-type = ["cdylib"]
+            [dependencies]
+            pyo3 = { version = "0.29.0", optional = true }
+            [features]
+            embed = ["dep:pyo3"]
+        "#},
+    )?;
+    fs::write(
+        package.join("pyproject.toml"),
+        indoc::indoc! {r#"
+            [build-system]
+            requires = ["maturin>=1.0,<2.0"]
+            build-backend = "maturin"
+            [project]
+            name = "optional-pyo3"
+            version = "0.1.0"
+            [tool.maturin]
+            targets = [{ name = "optional_pyo3", bindings = "cffi" }, { name = "tool" }]
+        "#},
+    )?;
+    fs::write(package.join("src/lib.rs"), "")?;
+    fs::write(package.join("src/bin/tool.rs"), "fn main() {}")?;
+    let output = Command::new(env!("CARGO_BIN_EXE_maturin"))
+        .current_dir(&package)
+        .args(["pep517", "write-sdist", "--sdist-directory"])
+        .arg(tmp.path())
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(tmp.path().join("optional_pyo3-0.1.0.tar.gz").is_file());
+    Ok(())
+}
+
 #[rstest::rstest]
 #[case::normal("dependencies", "0.1.0")]
 #[case::prerelease_path("dependencies", "0.1.0-alpha.1")]

@@ -302,7 +302,7 @@ impl GenerateCI {
                 true,
             )?;
             let (layout, targets) =
-                crate::build_context::resolve_project_targets(&deps, pyproject, None)?;
+                crate::build_context::resolve_project_targets(&deps, pyproject, None, false)?;
             // Standalone binaries restrict platforms without changing the extension's ABI.
             let ci_targets = if targets.iter().any(|t| t.target.is_bin()) {
                 CiTargets::WithBinaries

@@ -185,7 +185,7 @@ impl BuildContextBuilder {
             merged_pyproject_options.features_from_pyproject,
         )?;
         let (bridge, mut compile_targets) =
-            resolve_project_targets(&crate_deps, pyproject, cli_bindings)?;
+            resolve_project_targets(&crate_deps, pyproject, cli_bindings, sdist_only)?;
 
         // Validated after bridge detection rather than inside `ProjectLayout`
         // so layout resolution stays independent of bindings and both explicit
@@ -815,12 +815,14 @@ pub(crate) fn resolve_project_targets(
     deps: &CrateDependencies,
     pyproject: Option<&PyProjectToml>,
     cli: Option<Bindings>,
+    sdist_only: bool,
 ) -> Result<(BridgeModel, Vec<ResolvedTarget>)> {
     let metadata = deps.cargo_metadata;
     let project = pyproject.and_then(PyProjectToml::bindings);
     let config = pyproject.and_then(PyProjectToml::targets);
     if let Some(entries) = pyproject.and_then(PyProjectToml::target_bindings) {
-        let targets = super::targets::resolve_targets(metadata, deps, entries, cli, project)?;
+        let targets =
+            super::targets::resolve_targets(metadata, deps, entries, cli, project, sdist_only)?;
         return Ok((project_bridge(&targets), targets));
     }
     let bridge = find_bridge_with_deps(metadata, cli.or(project), deps)?;
@@ -1383,7 +1385,7 @@ mod tests {
         )
         .unwrap();
         for (cli, expected) in [(None, "ext"), (Some(Bindings::Bin), "cli")] {
-            let (_, targets) = resolve_project_targets(&deps, Some(&config), cli).unwrap();
+            let (_, targets) = resolve_project_targets(&deps, Some(&config), cli, false).unwrap();
             assert_eq!(targets.len(), 1);
             assert_eq!(targets[0].target.name, expected);
         }
@@ -1402,7 +1404,7 @@ mod tests {
         "#,
         )
         .unwrap();
-        let (_, targets) = resolve_project_targets(&deps, Some(&config), None).unwrap();
+        let (_, targets) = resolve_project_targets(&deps, Some(&config), None, false).unwrap();
         let mut meta = Metadata24::new("demo".into(), pep440_rs::Version::new([1]));
         let linux = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
         let windows = Target::from_resolved_target_triple("x86_64-pc-windows-msvc").unwrap();
