@@ -4,7 +4,7 @@ use crate::auditwheel::MacOSRepairer;
 #[cfg(feature = "sbom")]
 use crate::auditwheel::get_sysroot_path;
 use crate::auditwheel::{
-    AuditResult, AuditedArtifact, ElfRepairer, PatchKind, PythonLinkage, RepairPaths,
+    AuditResult, AuditedArtifact, ElfRepairer, GraftPlan, PatchKind, PythonLinkage, RepairPaths,
     WheelRepairer, WindowsRepairer, check_standalone_bin, log_grafted_libs,
     places_windows_dlls_at_root, prepare_grafted_libs,
 };
@@ -239,8 +239,11 @@ impl BuildOrchestrator<'_> {
         };
 
         let temp_dir = writer.temp_dir()?;
-        let (grafted, libs_copied) =
-            prepare_grafted_libs(audited, temp_dir.path(), arch_requirements, dll_name_prefix)?;
+        let GraftPlan {
+            grafted,
+            renames,
+            libs_copied,
+        } = prepare_grafted_libs(audited, temp_dir.path(), arch_requirements, dll_name_prefix)?;
         // Reflink/copy a clean unpatched copy of every artifact that the
         // upcoming `repairer.patch` call will rewrite back to its cargo
         // output path before any bytes are touched, then transition its
@@ -249,6 +252,7 @@ impl BuildOrchestrator<'_> {
         let extension_dir = project.artifact_dir();
         let kind = PatchKind::Repair {
             grafted: &grafted,
+            renames: &renames,
             paths: RepairPaths {
                 libs_dir: &libs_dir,
                 extension_dir: &extension_dir,

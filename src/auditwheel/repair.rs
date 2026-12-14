@@ -9,9 +9,9 @@
 
 use crate::artifact::BuildArtifact;
 use crate::util::hash_file;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::borrow::Borrow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use fs_err as fs;
@@ -59,15 +59,13 @@ pub struct GraftedLib {
     /// For Mach-O this can be a full install name like `/usr/local/lib/libfoo.dylib`
     /// or `@rpath/libfoo.dylib`.
     pub original_name: String,
-    /// Additional install names that resolve to the same file on disk.
-    /// These need the same rewriting as `original_name` → `new_name`.
-    pub aliases: Vec<String>,
     /// New filename with hash suffix (e.g., `libfoo-ab12cd34.so.1`)
     pub new_name: String,
     /// Path to the writable temporary copy (ready for patching).
     pub dest_path: PathBuf,
-    /// Libraries this one depends on (from lddtree's `needed` field).
-    pub needed: Vec<String>,
+    /// This library's references to other grafted libraries, as
+    /// referenced name → new filename.
+    pub renames: BTreeMap<String, String>,
     /// Runtime library search paths from the original library.
     pub rpath: Vec<String>,
     /// **Universal2 only**: CPU architectures that require this library.
@@ -177,6 +175,9 @@ pub enum PatchKind<'a> {
         /// Libraries staged into a temporary directory ready to be added
         /// to the wheel and referenced from the patched artifacts.
         grafted: &'a [GraftedLib],
+        /// For each audited artifact, in order, the libraries it references
+        /// as referenced name → new filename.
+        renames: &'a [BTreeMap<String, String>],
         /// Compute the relative RPATH / `@loader_path` per artifact.
         paths: RepairPaths<'a>,
     },
@@ -273,6 +274,17 @@ pub trait WheelRepairer {
     }
 }
 
+/// Libraries prepared for grafting, with the names each artifact and each
+/// grafted library must rewrite.
+pub struct GraftPlan {
+    pub grafted: Vec<GraftedLib>,
+    /// For each audited artifact, in order, its references to grafted
+    /// libraries as referenced name → new filename.
+    pub renames: Vec<BTreeMap<String, String>>,
+    /// Original paths of the libraries that were copied.
+    pub libs_copied: HashSet<PathBuf>,
+}
+
 /// Prepare external libraries for grafting into a wheel.
 ///
 /// For each library:
@@ -280,11 +292,12 @@ pub trait WheelRepairer {
 /// 2. Generates a hash-suffixed filename to avoid DLL hell
 /// 3. Copies to `temp_dir` and makes the copy writable
 ///
-/// Returns the prepared libraries and the set of original paths that were copied.
-///
-/// Libraries with the same realpath or hashed filename share one copy, with
-/// additional install names recorded as aliases. An install name must not
-/// refer to two different grafted libraries in the same wheel.
+/// Libraries with the same realpath or hashed filename share one copy.
+/// Each artifact's references are resolved separately, because two
+/// artifacts can find different files under one name, such as a build
+/// script's library compiled once per Cargo target directory. Within one
+/// artifact, which patching rewrites as a whole, or one grafted library, a
+/// name must not refer to two different files.
 ///
 /// The optional `arch_requirements` parameter is used for universal2 macOS builds
 /// to track which CPU architectures require each library (by realpath). This
@@ -299,89 +312,105 @@ pub fn prepare_grafted_libs(
     temp_dir: &Path,
     arch_requirements: Option<&HashMap<PathBuf, HashSet<String>>>,
     name_prefix: Option<&str>,
-) -> Result<(Vec<GraftedLib>, HashSet<PathBuf>)> {
-    let mut grafted = Vec::new();
+) -> Result<GraftPlan> {
+    let mut grafted: Vec<GraftedLib> = Vec::new();
+    let mut sources: Vec<&Path> = Vec::new();
     let mut libs_copied = HashSet::new();
     let mut realpath_to_idx = HashMap::new();
     let mut new_name_to_idx = HashMap::new();
-    let mut original_names = HashMap::new();
+    let mut renames = Vec::with_capacity(audited.len());
+    let conflict = |name: &str, first: &Path, second: &Path| {
+        anyhow::anyhow!(
+            "Cannot repair wheel: library name '{name}' resolves to conflicting libraries '{}' and '{}'",
+            first.display(),
+            second.display()
+        )
+    };
 
-    for lib in audited.iter().flat_map(|a| &a.external_libs) {
-        let source_path = lib.realpath.as_deref().with_context(|| {
-            format!(
-                "Cannot repair wheel, because required library {} could not be located.",
-                lib.path.display()
-            )
-        })?;
+    for artifact in audited {
+        let mut by_name = HashMap::new();
+        let mut artifact_renames = BTreeMap::new();
+        for lib in &artifact.external_libs {
+            let source_path = lib.realpath.as_deref().with_context(|| {
+                format!(
+                    "Cannot repair wheel, because required library {} could not be located.",
+                    lib.path.display()
+                )
+            })?;
+            let required_archs = arch_requirements.and_then(|reqs| reqs.get(source_path));
 
-        let (idx, name_to_copy) = if let Some(&idx) = realpath_to_idx.get(source_path) {
-            (idx, None)
-        } else {
-            // Identical files at different paths can share a hashed filename.
-            let new_name = hashed_lib_name_with_prefix(&lib.name, source_path, name_prefix)?;
-            let idx = *new_name_to_idx
-                .entry(lib_name_key(&new_name))
-                .or_insert(grafted.len());
-            realpath_to_idx.insert(source_path, idx);
-            (idx, (idx == grafted.len()).then_some(new_name))
-        };
+            let idx = if let Some(&idx) = realpath_to_idx.get(source_path) {
+                idx
+            } else {
+                // Identical files at different paths can share a hashed filename.
+                let new_name = hashed_lib_name_with_prefix(&lib.name, source_path, name_prefix)?;
+                let idx = *new_name_to_idx
+                    .entry(lib_name_key(&new_name))
+                    .or_insert(grafted.len());
+                realpath_to_idx.insert(source_path, idx);
+                if idx == grafted.len() {
+                    let dest_path = temp_dir.join(&new_name);
+                    fs::copy(source_path, &dest_path)?;
+                    // Make the copy writable so platform-specific tools can modify it.
+                    let mut perms = fs::metadata(&dest_path)?.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    fs::set_permissions(&dest_path, perms)?;
+                    libs_copied.insert(source_path.to_owned());
+                    sources.push(source_path);
+                    grafted.push(GraftedLib {
+                        original_name: lib.name.clone(),
+                        new_name,
+                        dest_path,
+                        renames: BTreeMap::new(),
+                        rpath: Vec::new(),
+                        required_archs: HashSet::new(),
+                    });
+                }
+                idx
+            };
 
-        // Patchers use a single name map for the whole wheel, including aliases.
-        if let Some((previous_idx, previous_path)) =
-            original_names.insert(lib_name_key(&lib.name), (idx, source_path))
-            && previous_idx != idx
-        {
-            bail!(
-                "Cannot repair wheel: library name '{}' resolves to conflicting libraries '{}' and '{}'",
-                lib.name,
-                previous_path.display(),
-                source_path.display()
-            );
-        }
-
-        let required_archs = arch_requirements.and_then(|reqs| reqs.get(source_path));
-        if let Some(new_name) = name_to_copy {
-            let dest_path = temp_dir.join(&new_name);
-            fs::copy(source_path, &dest_path)?;
-            // Make the copy writable so platform-specific tools can modify it.
-            let mut perms = fs::metadata(&dest_path)?.permissions();
-            #[allow(clippy::permissions_set_readonly_false)]
-            perms.set_readonly(false);
-            fs::set_permissions(&dest_path, perms)?;
-            libs_copied.insert(source_path.to_owned());
-
-            grafted.push(GraftedLib {
-                original_name: lib.name.clone(),
-                aliases: Vec::new(),
-                new_name,
-                dest_path,
-                needed: lib.needed.clone(),
-                rpath: lib.rpath.clone(),
-                required_archs: required_archs.cloned().unwrap_or_default(),
-            });
-            continue;
-        }
-
-        let existing = &mut grafted[idx];
-        if lib.name != existing.original_name && !existing.aliases.contains(&lib.name) {
-            existing.aliases.push(lib.name.clone());
-        }
-        for needed in &lib.needed {
-            if !existing.needed.contains(needed) {
-                existing.needed.push(needed.clone());
+            if let Some(previous) = by_name.insert(lib_name_key(&lib.name), idx)
+                && previous != idx
+            {
+                return Err(conflict(&lib.name, sources[previous], source_path));
+            }
+            let existing = &mut grafted[idx];
+            artifact_renames.insert(lib.name.clone(), existing.new_name.clone());
+            for rpath in &lib.rpath {
+                if !existing.rpath.contains(rpath) {
+                    existing.rpath.push(rpath.clone());
+                }
+            }
+            if let Some(reqs) = required_archs {
+                existing.required_archs.extend(reqs.iter().cloned());
             }
         }
-        for rpath in &lib.rpath {
-            if !existing.rpath.contains(rpath) {
-                existing.rpath.push(rpath.clone());
+
+        // A grafted library finds its dependencies the way this artifact did.
+        for lib in &artifact.external_libs {
+            let idx = by_name[&lib_name_key(&lib.name)];
+            for needed in &lib.needed {
+                let Some(&dep) = by_name.get(&lib_name_key(needed)) else {
+                    continue;
+                };
+                let new_name = grafted[dep].new_name.clone();
+                if let Some(previous) = grafted[idx].renames.insert(needed.clone(), new_name)
+                    && previous != grafted[dep].new_name
+                {
+                    let previous = new_name_to_idx[&lib_name_key(&previous)];
+                    return Err(conflict(needed, sources[previous], sources[dep]));
+                }
             }
         }
-        if let Some(reqs) = required_archs {
-            existing.required_archs.extend(reqs.iter().cloned());
-        }
+        renames.push(artifact_renames);
     }
 
-    Ok((grafted, libs_copied))
+    Ok(GraftPlan {
+        grafted,
+        renames,
+        libs_copied,
+    })
 }
 
 /// Match DLL names case-insensitively, even when cross-compiling.
@@ -528,68 +557,122 @@ mod tests {
         assert_ne!(a, b);
     }
 
-    fn audited_with_lib(name: &str, source: &Path) -> AuditedArtifact {
+    fn library(name: &str, source: &Path, needed: &[&str]) -> lddtree::Library {
+        lddtree::Library {
+            name: name.to_string(),
+            path: source.to_owned(),
+            realpath: Some(source.to_owned()),
+            needed: needed.iter().map(|n| n.to_string()).collect(),
+            rpath: Vec::new(),
+        }
+    }
+
+    fn audited_with_libs(external_libs: Vec<lddtree::Library>) -> AuditedArtifact {
         AuditedArtifact {
             is_bin: false,
             artifact: BuildArtifact {
-                path: source.with_extension("artifact"),
+                path: external_libs[0].path.with_extension("artifact"),
                 import_lib_path: None,
                 debuginfo_path: None,
                 linked_paths: Vec::new(),
                 thin_artifacts: Vec::new(),
                 staging: crate::artifact::CargoOutputState::NotStaged,
             },
-            external_libs: vec![lddtree::Library {
-                name: name.to_string(),
-                path: source.to_owned(),
-                realpath: Some(source.to_owned()),
-                needed: Vec::new(),
-                rpath: Vec::new(),
-            }],
+            external_libs,
             arch_requirements: HashMap::new(),
         }
     }
 
+    fn audited_with_lib(name: &str, source: &Path) -> AuditedArtifact {
+        audited_with_libs(vec![library(name, source, &[])])
+    }
+
     #[test]
-    fn test_prepare_grafted_libs_rejects_conflicting_names_and_aliases() {
+    fn test_prepare_grafted_libs_rejects_one_name_for_two_files_in_one_patch() {
         let src = tempfile::tempdir().unwrap();
         let first = src.path().join("first");
         let second = src.path().join("second");
+        let shared = src.path().join("shared");
         fs::write(&first, b"first library").unwrap();
         fs::write(&second, b"second library").unwrap();
+        fs::write(&shared, b"shared library").unwrap();
+        // A library shared by both artifacts can reference only one copy.
+        let sharing = |dependency: &Path| {
+            audited_with_libs(vec![
+                library("libshared.so", &shared, &["libanswer.so"]),
+                library("libanswer.so", dependency, &[]),
+            ])
+        };
 
         for (name, audited) in [
             (
-                "libanswer.so",
-                vec![
-                    audited_with_lib("libanswer.so", &first),
-                    audited_with_lib("libanswer.so", &second),
-                ],
-            ),
-            (
                 "answer.dll",
-                vec![
-                    audited_with_lib("Answer.DLL", &first),
-                    audited_with_lib("answer.dll", &second),
-                ],
+                vec![audited_with_libs(vec![
+                    library("Answer.DLL", &first, &[]),
+                    library("answer.dll", &second, &[]),
+                ])],
             ),
+            // Universal2 slices are patched together.
             (
                 "@rpath/libanswer.dylib",
-                vec![
-                    audited_with_lib("/one/libanswer.dylib", &first),
-                    audited_with_lib("/two/libanswer.dylib", &second),
-                    audited_with_lib("@rpath/libanswer.dylib", &first),
-                    audited_with_lib("@rpath/libanswer.dylib", &second),
-                ],
+                vec![audited_with_libs(vec![
+                    library("@rpath/libanswer.dylib", &first, &[]),
+                    library("@rpath/libanswer.dylib", &second, &[]),
+                ])],
             ),
+            ("libanswer.so", vec![sharing(&first), sharing(&second)]),
         ] {
             let dest = tempfile::tempdir().unwrap();
-            let err = prepare_grafted_libs(&audited, dest.path(), None, None)
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains(name), "{err}");
+            let Err(err) = prepare_grafted_libs(&audited, dest.path(), None, None) else {
+                panic!("{name} resolved to two files");
+            };
+            let err = err.to_string();
+            assert!(err.contains(&format!("'{name}'")), "{err}");
             assert!(err.contains(first.to_str().unwrap()), "{err}");
             assert!(err.contains(second.to_str().unwrap()), "{err}");
+        }
+    }
+
+    // A build script's library compiled in two Cargo target directories.
+    #[test]
+    fn test_prepare_grafted_libs_resolves_names_per_artifact() {
+        let src = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let path = |name: &str| {
+            let path = src.path().join(name);
+            fs::write(&path, name).unwrap();
+            path
+        };
+        let (outer_a, answer_a) = (path("outer_a"), path("answer_a"));
+        let (outer_b, answer_b) = (path("outer_b"), path("answer_b"));
+        let audited = [
+            audited_with_libs(vec![
+                library("libouter.so", &outer_a, &["libanswer.so"]),
+                library("libanswer.so", &answer_a, &[]),
+            ]),
+            audited_with_libs(vec![
+                library("libouter.so", &outer_b, &["libanswer.so"]),
+                library("libanswer.so", &answer_b, &[]),
+            ]),
+        ];
+        let plan = prepare_grafted_libs(&audited, dest.path(), None, None).unwrap();
+        assert_eq!(plan.grafted.len(), 4);
+        let copy = |source: &str| {
+            plan.grafted
+                .iter()
+                .find(|lib| fs::read_to_string(&lib.dest_path).unwrap() == source)
+                .unwrap()
+        };
+        for (renames, side) in plan.renames.iter().zip(["a", "b"]) {
+            let outer = copy(&format!("outer_{side}"));
+            let answer = &copy(&format!("answer_{side}")).new_name;
+            let expected = BTreeMap::from([
+                ("libouter.so".to_owned(), outer.new_name.clone()),
+                ("libanswer.so".to_owned(), answer.clone()),
+            ]);
+            assert_eq!(renames, &expected);
+            let expected = BTreeMap::from([("libanswer.so".to_owned(), answer.clone())]);
+            assert_eq!(outer.renames, expected);
         }
     }
 
@@ -607,10 +690,23 @@ mod tests {
             audited_with_lib("alias.dll", &first),
             audited_with_lib("alias.dll", &second),
         ];
-        let (grafted, copied) = prepare_grafted_libs(&audited, dest.path(), None, None).unwrap();
-        assert_eq!(copied, HashSet::from([first]));
-        assert_eq!(grafted.len(), 1);
-        assert_eq!(grafted[0].aliases, ["answer.dll", "alias.dll"]);
+        let plan = prepare_grafted_libs(&audited, dest.path(), None, None).unwrap();
+        assert_eq!(plan.libs_copied, HashSet::from([first]));
+        assert_eq!(plan.grafted.len(), 1);
+        let new_name = &plan.grafted[0].new_name;
+        let names: Vec<_> = plan
+            .renames
+            .iter()
+            .flat_map(|renames| renames.iter())
+            .map(|(old, new)| {
+                assert_eq!(new, new_name);
+                old.as_str()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            ["Answer.DLL", "answer.dll", "alias.dll", "alias.dll"]
+        );
     }
 
     #[test]
@@ -624,7 +720,9 @@ mod tests {
         fs_err::set_permissions(&src_lib, perms).unwrap();
 
         let audited = [audited_with_lib("libreadonly.so.1", &src_lib)];
-        let (grafted, _) = prepare_grafted_libs(&audited, dest_dir.path(), None, None).unwrap();
+        let grafted = prepare_grafted_libs(&audited, dest_dir.path(), None, None)
+            .unwrap()
+            .grafted;
         assert_eq!(grafted.len(), 1);
         assert!(
             !fs_err::metadata(&grafted[0].dest_path)

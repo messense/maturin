@@ -18,7 +18,7 @@ use arwen::macho::MachoContainer;
 use fat_macho::{Error as FatMachoError, FatReader};
 use lddtree::Library;
 use path_slash::PathExt as _;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 /// macOS/Mach-O wheel repairer (delocate equivalent).
@@ -58,7 +58,7 @@ impl WheelRepairer for MacOSRepairer {
                             .insert(thin.arch.clone());
 
                         // Deduplicate by (realpath, install_name) so alternate install names
-                        // referenced by another slice are preserved as aliases in
+                        // referenced by another slice are still rewritten by
                         // `prepare_grafted_libs`, while merging slice-specific needed/rpath.
                         let key = (realpath.clone(), lib.name.clone());
                         if let Some(&idx) = seen_lib_keys.get(&key) {
@@ -101,8 +101,12 @@ impl WheelRepairer for MacOSRepairer {
     }
 
     fn patch(&self, artifacts: &[AuditedArtifact], kind: &PatchKind<'_>) -> Result<()> {
-        let (grafted, paths) = match kind {
-            PatchKind::Repair { grafted, paths } => (*grafted, paths),
+        let (grafted, renames, paths) = match kind {
+            PatchKind::Repair {
+                grafted,
+                renames,
+                paths,
+            } => (*grafted, *renames, paths),
             // macOS has no editable-mode patching today; the default
             // `patch_required` returns all-false for `Editable` so this
             // arm is unreachable in practice, but we still degrade
@@ -114,15 +118,6 @@ impl WheelRepairer for MacOSRepairer {
         for lib in grafted {
             if !lib.required_archs.is_empty() {
                 verify_universal_archs(&lib.dest_path, &lib.required_archs, &lib.original_name)?;
-            }
-        }
-
-        // Build a lookup from all known install names → new leaf name.
-        let mut name_map: BTreeMap<&str, &str> = BTreeMap::new();
-        for lib in grafted {
-            name_map.insert(lib.original_name.as_str(), lib.new_name.as_str());
-            for alias in &lib.aliases {
-                name_map.insert(alias.as_str(), lib.new_name.as_str());
             }
         }
 
@@ -149,13 +144,9 @@ impl WheelRepairer for MacOSRepairer {
 
             // Collect install name changes for cross-references between grafted libs.
             let install_name_changes: Vec<(&str, String)> = lib
-                .needed
+                .renames
                 .iter()
-                .filter_map(|n| {
-                    name_map
-                        .get(n.as_str())
-                        .map(|new| (n.as_str(), format!("@loader_path/{new}")))
-                })
+                .map(|(old, new)| (old.as_str(), format!("@loader_path/{new}")))
                 .collect();
 
             patch_macho(
@@ -179,40 +170,34 @@ impl WheelRepairer for MacOSRepairer {
         // `patch_required` prediction so `copy_back_cargo_outputs`
         // doesn't pay an unnecessary reflink/copy for them either.
         //
-        // The per-artifact filter relies on a `lddtree` invariant: the
+        // The per-artifact renames rely on a `lddtree` invariant: the
         // `Library::name` it stores in `external_libs` is the exact
         // install-name string read from the binary's `LC_LOAD_DYLIB`
         // (see `lddtree::find_macho_library` -> `try_single_candidate`,
         // which sets `name: lib_name.to_string()` from the unmodified
-        // load-command bytes). The grafted `name_map` is keyed by the
-        // same field via `prepare_grafted_libs`, so equality is
+        // load-command bytes). `prepare_grafted_libs` keys each
+        // artifact's renames by the same field, so equality is
         // byte-exact. If `lddtree` ever normalizes leaf-vs-`@rpath/`
-        // forms, this filter would start being narrower than
+        // forms, these renames would start being narrower than
         // `patch_macho`'s `change_install_name` lookup (which itself
         // searches `LC_LOAD_DYLIB` for the exact `old` string and
         // silently no-ops on `DylibNameMissing`); add a regression
         // fixture before bumping `lddtree` past 0.5.x if so.
-        for audited in artifacts {
+        for (audited, renames) in artifacts.iter().zip(renames) {
             if audited.external_libs.is_empty() {
                 continue;
             }
             let rel = paths.relative_libs_dir(audited)?;
             let rel_slash = rel.to_slash_lossy();
-            let artifact_deps: HashSet<&str> = audited
-                .external_libs
+            let install_name_changes: Vec<(&str, String)> = renames
                 .iter()
-                .map(|lib| lib.name.as_str())
-                .collect();
-            let install_name_changes: Vec<(&str, String)> = name_map
-                .iter()
-                .filter(|(old, _)| artifact_deps.contains(**old))
                 .map(|(old, new)| {
                     let relative = if rel_slash.is_empty() {
                         format!("@loader_path/{new}")
                     } else {
                         format!("@loader_path/{rel_slash}/{new}")
                     };
-                    (*old, relative)
+                    (old.as_str(), relative)
                 })
                 .collect();
 

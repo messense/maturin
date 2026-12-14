@@ -523,7 +523,11 @@ impl WheelRepairer for ElfRepairer {
 
     fn patch(&self, audited: &[AuditedArtifact], kind: &PatchKind<'_>) -> Result<()> {
         match kind {
-            PatchKind::Repair { grafted, paths } => self.patch_repair(audited, grafted, paths),
+            PatchKind::Repair {
+                grafted,
+                renames,
+                paths,
+            } => self.patch_repair(audited, grafted, renames, paths),
             PatchKind::Editable => self.patch_editable(audited),
         }
     }
@@ -534,25 +538,16 @@ impl ElfRepairer {
         &self,
         audited: &[AuditedArtifact],
         grafted: &[GraftedLib],
+        renames: &[BTreeMap<String, String>],
         paths: &RepairPaths<'_>,
     ) -> Result<()> {
         patchelf::verify_patchelf()?;
-
-        // Build a lookup from original name → new soname for rewriting references.
-        let mut name_map: BTreeMap<&str, &str> = BTreeMap::new();
-        for l in grafted {
-            name_map.insert(l.original_name.as_str(), l.new_name.as_str());
-            for alias in &l.aliases {
-                name_map.insert(alias.as_str(), l.new_name.as_str());
-            }
-        }
 
         // Set soname and rpath on each grafted library.
         // Always set `$ORIGIN` if the library had an RPATH or depends on another grafted library.
         for lib in grafted {
             patchelf::set_soname(&lib.dest_path, &lib.new_name)?;
-            let has_grafted_deps = lib.needed.iter().any(|n| name_map.contains_key(n.as_str()));
-            if !lib.rpath.is_empty() || has_grafted_deps {
+            if !lib.rpath.is_empty() || !lib.renames.is_empty() {
                 patchelf::set_rpath(&lib.dest_path, &"$ORIGIN".to_string())?;
             }
         }
@@ -561,17 +556,8 @@ impl ElfRepairer {
         // Only replace entries that the artifact actually depends on to avoid
         // unnecessary patchelf invocations and errors when an old name is
         // absent from a given binary.
-        for aa in audited {
-            let artifact_deps: HashSet<&str> = aa
-                .external_libs
-                .iter()
-                .map(|lib| lib.name.as_str())
-                .collect();
-            let replacements: Vec<_> = name_map
-                .iter()
-                .filter(|(old, _)| artifact_deps.contains(**old))
-                .map(|(k, v)| (*k, v.to_string()))
-                .collect();
+        for (aa, renames) in audited.iter().zip(renames) {
+            let replacements: Vec<_> = renames.iter().collect();
             if !replacements.is_empty() {
                 patchelf::replace_needed(&aa.artifact.path, &replacements)?;
             }
@@ -579,15 +565,7 @@ impl ElfRepairer {
 
         // Update cross-references between grafted libraries
         for lib in grafted {
-            let lib_replacements: Vec<_> = lib
-                .needed
-                .iter()
-                .filter_map(|n| {
-                    name_map
-                        .get(n.as_str())
-                        .map(|new| (n.as_str(), new.to_string()))
-                })
-                .collect();
+            let lib_replacements: Vec<_> = lib.renames.iter().collect();
             if !lib_replacements.is_empty() {
                 patchelf::replace_needed(&lib.dest_path, &lib_replacements)?;
             }
@@ -1861,6 +1839,7 @@ edition = "2021"
         );
         let repair_kind = PatchKind::Repair {
             grafted: &[],
+            renames: &[],
             paths,
         };
         assert_eq!(

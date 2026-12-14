@@ -24,8 +24,8 @@ pub use linux::ElfRepairer;
 pub use macos::MacOSRepairer;
 pub use policy::Policy;
 pub use repair::{
-    AuditResult, AuditedArtifact, PatchKind, RepairPaths, WheelRepairer, log_grafted_libs,
-    prepare_grafted_libs,
+    AuditResult, AuditedArtifact, GraftPlan, PatchKind, RepairPaths, WheelRepairer,
+    log_grafted_libs, prepare_grafted_libs,
 };
 pub use windows::WindowsRepairer;
 pub(crate) use windows::places_windows_dlls_at_root;

@@ -1434,14 +1434,14 @@ fn repair_preserves_extension_out_dir_when_embedding(#[case] cargo_config: bool)
         r#"
         fn main() {
             println!("cargo:rerun-if-env-changed=PYO3_BUILD_EXTENSION_MODULE");
-            let mode = if std::env::var_os("PYO3_BUILD_EXTENSION_MODULE").is_some() {
-                "extension"
+            let (mode, answer) = if std::env::var_os("PYO3_BUILD_EXTENSION_MODULE").is_some() {
+                ("extension", 73)
             } else {
-                "embedding"
+                ("embedding", 74)
             };
             let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
             std::fs::write(out.join("mode.txt"), mode).unwrap();
-            std::fs::write(out.join("mode.c"), format!("int {mode}_answer(void) {{ return 73; }}")).unwrap();
+            std::fs::write(out.join("mode.c"), format!("int mode_answer(void) {{ return {answer}; }}")).unwrap();
             assert!(std::process::Command::new("cc").current_dir(&out)
                 .args(["-shared", "-fPIC", "mode.c", "-o", "libmode.so"]).status().unwrap().success());
             println!("cargo:rustc-link-search=native={}", out.display());
@@ -1453,10 +1453,26 @@ fn repair_preserves_extension_out_dir_when_embedding(#[case] cargo_config: bool)
         package.join("src/lib.rs"),
         r#"
         use pyo3::prelude::*;
-        extern "C" { fn extension_answer() -> i32; }
+        extern "C" { fn mode_answer() -> i32; }
+        pub fn answer() -> i32 { unsafe { mode_answer() } }
         #[pymodule]
         fn my_library(module: &Bound<'_, PyModule>) -> PyResult<()> {
-            module.add("answer", unsafe { extension_answer() })
+            module.add("answer", answer())
+        }
+    "#,
+    )?;
+    // Both artifacts link a `libmode.so` with the same name, but each build
+    // directory's copy is different, so the wheel needs both.
+    fs::write(
+        package.join("src/bin/runner.rs"),
+        r#"
+        use pyo3::prelude::*;
+        fn main() -> PyResult<()> {
+            println!("{}", my_library::answer());
+            Python::attach(|py| {
+                println!("{}", py.import("sys")?.getattr("version")?);
+                Ok(())
+            })
         }
     "#,
     )?;
@@ -1480,7 +1496,8 @@ fn repair_preserves_extension_out_dir_when_embedding(#[case] cargo_config: bool)
         paths = [sysconfig.get_config_var('LIBDIR'), os.environ.get('LD_LIBRARY_PATH')]
         os.environ['LD_LIBRARY_PATH'] = os.pathsep.join(filter(None, paths))
         runner = Path(sys.executable).with_name('runner')
-        assert check_output([runner], text=True).strip() == sys.version
+        output = check_output([runner], text=True)
+        assert output == f'74\n{sys.version}\n', output
     "#};
     assert!(
         Command::new(&python)

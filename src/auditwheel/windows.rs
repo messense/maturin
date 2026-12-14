@@ -17,7 +17,7 @@ use super::audit::{PythonLinkage, standalone_python_error};
 use super::repair::{AuditResult, AuditedArtifact, GraftedLib, PatchKind, WheelRepairer};
 use crate::artifact::BuildArtifact;
 use anyhow::{Context, Result, bail};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// Top-level `.pyd` files have no package `__init__.py` to register `.libs`.
@@ -57,29 +57,22 @@ impl WheelRepairer for WindowsRepairer {
     }
 
     fn patch(&self, audited: &[AuditedArtifact], kind: &PatchKind<'_>) -> Result<()> {
-        let grafted: &[GraftedLib] = match kind {
-            PatchKind::Repair { grafted, .. } => grafted,
+        let (grafted, renames): (&[GraftedLib], _) = match kind {
+            PatchKind::Repair {
+                grafted, renames, ..
+            } => (grafted, *renames),
             // Windows has no editable-mode patching today; matches the
             // default `patch_required` returning all-false for Editable.
             PatchKind::Editable => return Ok(()),
         };
-        // Build a case-insensitive lookup from lowercase original name → (original_name, new_name).
-        // Include aliases so all names pointing to the same file are rewritten.
-        let mut replacements_map: std::collections::HashMap<String, (&str, &str)> =
-            std::collections::HashMap::new();
-        for l in grafted {
-            if !l.original_name.eq_ignore_ascii_case(&l.new_name) {
-                replacements_map
-                    .entry(l.original_name.to_ascii_lowercase())
-                    .or_insert((l.original_name.as_str(), l.new_name.as_str()));
-            }
-            for alias in &l.aliases {
-                if !alias.eq_ignore_ascii_case(&l.new_name) {
-                    replacements_map
-                        .entry(alias.to_ascii_lowercase())
-                        .or_insert((alias.as_str(), l.new_name.as_str()));
-                }
-            }
+        // Skip names that already match the grafted file. DLL names are
+        // case-insensitive on Windows.
+        fn replacements(renames: &BTreeMap<String, String>) -> Vec<(&str, &str)> {
+            renames
+                .iter()
+                .filter(|(old, new)| !old.eq_ignore_ascii_case(new))
+                .map(|(old, new)| (old.as_str(), new.as_str()))
+                .collect()
         }
 
         // Patch each artifact's import table to reference the new names.
@@ -87,17 +80,9 @@ impl WheelRepairer for WindowsRepairer {
         // Skip artifacts whose import table doesn't reference any grafted
         // DLL — `pe_patch::replace_needed` would otherwise rewrite the
         // file even when no entries match, polluting cargo's incremental
-        // cache (#2969). DLL names are case-insensitive on Windows.
-        for aa in audited {
-            let artifact_deps: std::collections::BTreeSet<String> = aa
-                .external_libs
-                .iter()
-                .map(|lib| lib.name.to_ascii_lowercase())
-                .collect();
-            let artifact_replacements: Vec<(&str, &str)> = artifact_deps
-                .iter()
-                .filter_map(|dep| replacements_map.get(dep).copied())
-                .collect();
+        // cache (#2969).
+        for (aa, renames) in audited.iter().zip(renames) {
+            let artifact_replacements = replacements(renames);
             if !artifact_replacements.is_empty() {
                 super::pe_patch::replace_needed(&aa.artifact.path, &artifact_replacements)
                     .with_context(|| {
@@ -113,11 +98,7 @@ impl WheelRepairer for WindowsRepairer {
 
         // Patch cross-references between grafted DLLs and clear DependentLoadFlags
         for lib in grafted {
-            let lib_replacements: Vec<(&str, &str)> = lib
-                .needed
-                .iter()
-                .filter_map(|n| replacements_map.get(&n.to_ascii_lowercase()).copied())
-                .collect();
+            let lib_replacements = replacements(&lib.renames);
             if !lib_replacements.is_empty() {
                 super::pe_patch::replace_needed(&lib.dest_path, &lib_replacements).with_context(
                     || format!("Failed to patch PE imports in {}", lib.dest_path.display()),
