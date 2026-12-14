@@ -238,6 +238,9 @@ fn cargo_build_command_with_config(
     build_command
         .env_remove("MATURIN_PEP517_METADATA_DIR")
         .env_remove("MATURIN_PEP517_RESULT_FILE");
+    if bridge_model.is_bin() {
+        build_command.env_remove("PYO3_BUILD_EXTENSION_MODULE");
+    }
 
     if !rustflags.flags.is_empty() && rustflags.flags != original_rustflags {
         build_command.env("CARGO_ENCODED_RUSTFLAGS", rustflags.encode()?);
