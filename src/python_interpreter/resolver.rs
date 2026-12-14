@@ -82,8 +82,8 @@ impl Candidate {
 
 /// Discovery result: `(candidates, host_python)`.
 ///
-/// `host_python` is only set during cross-compilation (from `PYO3_CROSS_LIB_DIR`)
-/// and is used by the caller to set `PYO3_PYTHON` / `PYTHON_SYS_EXECUTABLE`.
+/// Cross builds can use a runnable host Python for build scripts and CFFI
+/// while the target ABI comes from sysconfig.
 type DiscoveryResult = (Vec<Candidate>, Option<PythonInterpreter>);
 
 /// A parsed interpreter specification from a user-provided string.
@@ -432,16 +432,7 @@ impl<'a> InterpreterResolver<'a> {
             );
         }
 
-        // Check if user-specified interpreters are valid file paths
-        for interp in self.user_interpreters {
-            if interp.components().count() > 1
-                && super::discovery::check_executable(interp, self.target, self.bridge)?.is_none()
-            {
-                bail!("{} is not a valid python interpreter", interp.display());
-            }
-        }
-
-        let interpreters = self.find_in_sysconfig(self.user_interpreters)?;
+        let (interpreters, host) = self.find_in_sysconfig(self.user_interpreters)?;
         if interpreters.is_empty() {
             bail!(
                 "Couldn't find any python interpreters from '{}'. \
@@ -454,16 +445,7 @@ impl<'a> InterpreterResolver<'a> {
                     .join(", ")
             );
         }
-        Ok((
-            interpreters
-                .into_iter()
-                .map(|interpreter| Candidate {
-                    interpreter,
-                    source: CandidateSource::Sysconfig,
-                })
-                .collect(),
-            None,
-        ))
+        Ok((Candidate::from_interpreters(interpreters), host))
     }
 
     /// Discover interpreters on the host machine.
@@ -498,7 +480,7 @@ impl<'a> InterpreterResolver<'a> {
             let sysconfig_result = self.find_in_sysconfig(self.user_interpreters);
             // Auto-discovery: swallow errors, fall through to placeholder.
             // User-specified interpreters: propagate parse errors.
-            let sysconfig_interps = if self.user_interpreters.is_empty() {
+            let (sysconfig_interps, host) = if self.user_interpreters.is_empty() {
                 sysconfig_result.unwrap_or_default()
             } else {
                 sysconfig_result?
@@ -507,16 +489,7 @@ impl<'a> InterpreterResolver<'a> {
             // either, fall through to the error below rather than silently
             // returning an empty list.
             if !sysconfig_interps.is_empty() || self.user_interpreters.is_empty() {
-                return Ok((
-                    sysconfig_interps
-                        .into_iter()
-                        .map(|interpreter| Candidate {
-                            interpreter,
-                            source: CandidateSource::Sysconfig,
-                        })
-                        .collect(),
-                    None,
-                ));
+                return Ok((Candidate::from_interpreters(sysconfig_interps), host));
             }
         }
 
@@ -590,7 +563,7 @@ impl<'a> InterpreterResolver<'a> {
         }
 
         if !missing.is_empty() {
-            let sysconfig_interps = self.find_in_sysconfig(&missing)?;
+            let (sysconfig_interps, _) = self.find_in_sysconfig(&missing)?;
             if !sysconfig_interps.is_empty()
                 && self.target.is_windows()
                 && !self.has_import_lib_support
@@ -912,14 +885,21 @@ impl<'a> InterpreterResolver<'a> {
     /// When `interpreters` is empty, returns all interpreters matching the target.
     /// Otherwise, parses each entry as an [`InterpreterSpec`] and looks up the
     /// corresponding sysconfig.
-    fn find_in_sysconfig(&self, interpreters: &[PathBuf]) -> Result<Vec<PythonInterpreter>> {
+    fn find_in_sysconfig(
+        &self,
+        interpreters: &[PathBuf],
+    ) -> Result<(Vec<PythonInterpreter>, Option<PythonInterpreter>)> {
         if interpreters.is_empty() {
-            return Ok(super::discovery::lookup_target(
-                self.target,
-                self.requires_python,
-                Some(self.bridge),
+            return Ok((
+                super::discovery::lookup_target(
+                    self.target,
+                    self.requires_python,
+                    Some(self.bridge),
+                ),
+                None,
             ));
         }
+        let mut host_python = None;
         let mut result = Vec::new();
         for interp in interpreters {
             let interp_display = interp.display().to_string();
@@ -927,7 +907,26 @@ impl<'a> InterpreterResolver<'a> {
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or(&interp_display);
-            let spec = match InterpreterSpec::parse(python_name)? {
+            // PEP 517 often passes a venv path ending in `python`. Probe paths
+            // for the requested ABI, but keep using the target's sysconfig.
+            // Bare names still require a version when cross-compiling.
+            let spec = if self.target.cross_compiling() && interp.components().count() > 1 {
+                let host = super::discovery::check_executable(interp, self.target, self.bridge)?
+                    .with_context(|| {
+                        format!("{interp_display} is not a valid python interpreter")
+                    })?;
+                let spec = InterpreterSpec {
+                    kind: host.interpreter_kind,
+                    major: host.major,
+                    minor: host.minor,
+                    abiflags: host.abi.abiflags.clone(),
+                };
+                host_python.get_or_insert(host);
+                Some(spec)
+            } else {
+                InterpreterSpec::parse(python_name)?
+            };
+            let spec = match spec {
                 Some(spec) => spec,
                 None => {
                     // version-less name like bare "pypy" — warn the user
@@ -957,7 +956,7 @@ impl<'a> InterpreterResolver<'a> {
             );
             result.push(PythonInterpreter::from_config(sysconfig.clone()));
         }
-        Ok(result)
+        Ok((result, host_python))
     }
 
     /// Build a PythonInterpreter from sysconfigdata.
