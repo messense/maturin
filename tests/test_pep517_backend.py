@@ -543,6 +543,28 @@ class TestRunMaturinAndHooks(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 1)
             self.assertIn("Cargo, the Rust package manager, is not installed", stderr.getvalue())
 
+    def test_cffi_build_dependency_respects_binding_overrides(self) -> None:
+        for binding, settings, env, expected in [
+            ("pyo3", {"maturin.build-args": "-b cffi"}, "-b bin", True),
+            ("pyo3", {"build-args": ["--bindings=cffi"]}, "", True),
+            ("pyo3", None, "-bcffi", True),
+            ("pyo3", {"maturin.build-args": "-vb cffi"}, "", True),
+            ("pyo3", None, "-vbcffi", True),
+            ("pyo3", None, "-vFbcffi", False),
+            ("cffi", None, "-vvb=bin", False),
+            ("cffi", None, "--bindings bin", False),
+            ("cffi", {"maturin.build-args": ["-b", "pyo3"]}, "", False),
+            ("cffi", None, "-- -b bin", True),
+        ]:
+            config = {"bindings": binding}
+            with self.subTest(settings=settings, env=env), mock.patch.object(
+                maturin, "get_config", return_value=config
+            ), mock.patch.dict(os.environ, {"MATURIN_PEP517_ARGS": env}), mock.patch(
+                "platform.python_implementation", return_value="CPython"
+            ):
+                for hook in (maturin.get_requires_for_build_wheel, maturin.get_requires_for_build_editable):
+                    self.assertEqual("cffi" in hook(settings), expected)
+
     def test_get_requires_for_build_wheel_cffi_pypy_and_puccinialin(self) -> None:
         with mock.patch.object(maturin, "get_config", return_value={"bindings": "cffi"}), mock.patch(
             "shutil.which", return_value="/usr/bin/cargo"

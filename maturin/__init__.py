@@ -351,9 +351,30 @@ def build_sdist(sdist_directory: str, config_settings: Mapping[str, Any] | None 
     return _run_maturin(command, _get_env())
 
 
-# noinspection PyUnusedLocal
+def _bindings_override(args: list[str]) -> str | None:
+    for index, arg in enumerate(args):
+        if arg == "--":
+            break
+        # Clap accepts clusters like -vvbcffi. Stop at value-taking flags
+        # so e.g. -Fbcffi is a Cargo feature, not a binding override.
+        if arg.startswith("-") and not arg.startswith("--"):
+            arg = "-" + arg[1:].lstrip("vqf")
+        if arg in ("-b", "--bindings"):
+            return args[index + 1] if index + 1 < len(args) else None
+        if arg.startswith("--bindings="):
+            return arg.partition("=")[2]
+        if arg.startswith("-b"):
+            return arg[2:].lstrip("=")
+    return None
+
+
 def get_requires_for_build_wheel(config_settings: Mapping[str, Any] | None = None) -> list[str]:
-    if get_config().get("bindings") == "cffi" and platform.python_implementation() != "PyPy":
+    override = _bindings_override(get_maturin_pep517_args(config_settings))
+    if override is not None:
+        uses_cffi = override == "cffi"
+    else:
+        uses_cffi = get_config().get("bindings") == "cffi"
+    if uses_cffi and platform.python_implementation() != "PyPy":
         requirements = ["cffi"]
     else:
         requirements = []
