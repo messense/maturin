@@ -797,21 +797,16 @@ fn parse_conda_env_paths(stdout: &str) -> Vec<String> {
     paths
 }
 
-/// Returns the probed interpreter's `LIBDIR` if PyO3 should search it for
-/// libpython when building for `target`.
-///
-/// PyO3 always links libpython on iOS, Android, AIX, and Cygwin. On iOS,
-/// cibuildwheel uses a runnable cross-venv whose `LIBDIR` points at the target
-/// `Python.xcframework` even when cross compiling. On Android, AIX, and Cygwin,
-/// an abi3 cross-compile may fall back to a runnable host interpreter whose
-/// `LIBDIR` belongs to the host OS, so only keep it for native builds. Other
-/// targets don't link libpython, so the `LIBDIR` is never needed.
-/// Returns whether `target` links libpython from a probed `LIBDIR` (iOS, or
-/// native Android / AIX / Cygwin builds).
+/// Only search the probed libpython directory when it belongs to the target.
+/// On iOS, cibuildwheel's cross-venv points at the target `Python.xcframework`.
+/// Other cross builds can use a host interpreter whose libraries would be wrong.
 pub(super) fn target_needs_lib_dir(target: &Target) -> bool {
     target.is_ios()
         || (!target.cross_compiling()
-            && (target.is_android() || target.is_aix() || target.is_cygwin()))
+            && (target.is_android()
+                || target.is_aix()
+                || target.is_cygwin()
+                || target.is_windows()))
 }
 
 fn target_lib_dir(target: &Target, lib_dir: Option<String>) -> Option<String> {
@@ -1467,9 +1462,10 @@ mod tests {
             ("aarch64-linux-android", true, false),
             ("powerpc64-ibm-aix", true, false),
             ("x86_64-pc-cygwin", true, false),
+            ("x86_64-pc-windows-msvc", false, true),
+            ("x86_64-pc-windows-msvc", true, false),
             // Other targets don't link libpython
             ("x86_64-unknown-linux-gnu", false, false),
-            ("x86_64-pc-windows-msvc", false, false),
         ] {
             let mut target = Target::from_resolved_target_triple(triple).unwrap();
             target.set_cross_compiling(cross_compiling);

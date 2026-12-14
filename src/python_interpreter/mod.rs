@@ -185,10 +185,8 @@ pub struct PythonInterpreter {
     /// Only set when it describes the target: read from the target's
     /// sysconfig, or reported by a probed interpreter in a native build.
     pub soabi_platform: Option<String>,
-    /// Directory PyO3 should search for libpython, from sysconfig var `LIBDIR`.
-    ///
-    /// Only set on targets where PyO3 links libpython (iOS, Android, AIX,
-    /// Cygwin) and the probed interpreter's `LIBDIR` belongs to the target.
+    /// Directory PyO3 should search for libpython (`LIBDIR` or Windows `libs`).
+    /// Only set when the probed directory belongs to the target.
     pub lib_dir: Option<String>,
     /// What the interpreter reported about itself, if maturin can run it.
     ///
@@ -304,17 +302,18 @@ impl PythonInterpreter {
                 .as_ref()
                 .and_then(|probe| probe.platform.as_deref())
                 .is_some_and(|platform| platform.starts_with("mingw"))
-            && let Some(stable_abi) = stable_abi
         {
-            let lib_name = match stable_abi.kind {
-                StableAbiKind::Abi3 => "libpython3",
-                StableAbiKind::Abi3t => "libpython3t",
-            };
             content.push_str("\nlib_name=");
-            content.push_str(lib_name);
+            match stable_abi.map(|abi| abi.kind) {
+                Some(StableAbiKind::Abi3) => content.push_str("libpython3"),
+                Some(StableAbiKind::Abi3t) => content.push_str("libpython3t"),
+                None => content.push_str(&format!(
+                    "libpython{}.{}{}",
+                    self.major, self.minor, self.abiflags
+                )),
+            }
         }
-        // pyo3 always links libpython on iOS, Android, AIX, and Cygwin. When
-        // maturin writes a config file (e.g. for stable ABI builds) pyo3 no
+        // When maturin writes a config file (e.g. for stable ABI builds) pyo3 no
         // longer queries the interpreter, so pass along the target LIBDIR as
         // the search path, unless the user has supplied one explicitly via
         // `PYO3_CROSS_LIB_DIR`. Keep the target guard here as well because
