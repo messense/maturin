@@ -152,9 +152,17 @@ pub struct CargoTarget {
     pub name: String,
     /// Kind of target ("bin", "cdylib")
     pub kind: Option<CargoCrateType>,
-    // TODO: Add bindings option
-    // Bridge model, which kind of bindings to use
-    // pub bindings: Option<String>,
+    /// Bindings for this target. On binaries, `bin` means standalone and `pyo3` embeds Python.
+    pub bindings: Option<Bindings>,
+}
+
+impl CargoTarget {
+    pub(crate) fn matches(&self, target: &cargo_metadata::Target) -> bool {
+        self.name == target.name
+            && self
+                .kind
+                .is_none_or(|kind| target.crate_types.contains(&kind.into()))
+    }
 }
 
 /// Supported cargo crate types
@@ -413,7 +421,7 @@ pub struct ToolMaturin {
     pub python_packages: Option<Vec<String>>,
     /// Path to the wheel directory, defaults to `<module_name>.data`
     pub data: Option<PathBuf>,
-    /// Cargo compile targets
+    /// Cargo compile targets with their optional bindings.
     pub targets: Option<Vec<CargoTarget>>,
     /// Target configuration
     #[serde(default, rename = "target")]
@@ -776,6 +784,13 @@ impl PyProjectToml {
     pub fn targets(&self) -> Option<&[CargoTarget]> {
         self.maturin()
             .and_then(|maturin| maturin.targets.as_deref())
+    }
+
+    /// The target list when any entry sets `bindings`. A list without
+    /// explicit bindings remains a filter on the project bridge.
+    pub(crate) fn target_bindings(&self) -> Option<&[CargoTarget]> {
+        self.targets()
+            .filter(|targets| targets.iter().any(|target| target.bindings.is_some()))
     }
 
     /// Returns the value of `[tool.maturin.target.<target>]` in pyproject.toml

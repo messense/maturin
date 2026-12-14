@@ -13,11 +13,21 @@
 //! 5. Patch `__init__.py` with `os.add_dll_directory()` for runtime DLL
 //!    discovery
 
+use super::audit::{PythonLinkage, standalone_python_error};
 use super::repair::{AuditResult, AuditedArtifact, GraftedLib, PatchKind, WheelRepairer};
 use crate::artifact::BuildArtifact;
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+/// Top-level `.pyd` files have no package `__init__.py` to register `.libs`.
+/// Keep DLLs alongside the extension, and have any executable shims search
+/// that same directory instead of a separate copy in `.libs`.
+pub(crate) fn places_windows_dlls_at_root(project: &crate::ProjectContext) -> bool {
+    project.target.is_windows()
+        && matches!(project.bridge(), crate::BridgeModel::PyO3(_))
+        && project.project_layout.placement.is_top_level()
+}
 
 /// Windows wheel repairer (delvewheel equivalent).
 ///
@@ -34,12 +44,15 @@ pub struct WindowsRepairer {
     /// ships it as part of its distribution (it's a runtime prerequisite
     /// for PyPy's ctypes/cffi support).
     pub is_pypy: bool,
+    /// Whether this artifact may depend on the Python runtime.
+    pub python_linkage: PythonLinkage,
 }
 
 impl WheelRepairer for WindowsRepairer {
     fn audit(&self, artifact: &BuildArtifact, ld_paths: Vec<PathBuf>) -> Result<AuditResult> {
-        let external_libs = find_external_libs(&artifact.path, ld_paths, self.is_pypy)
-            .context("Failed to find external libraries for Windows wheel")?;
+        let external_libs =
+            find_external_libs(&artifact.path, ld_paths, self.is_pypy, self.python_linkage)
+                .context("Failed to find external libraries for Windows wheel")?;
         Ok(AuditResult::new(external_libs))
     }
 
@@ -156,7 +169,7 @@ fn is_api_set_dll(name: &str) -> bool {
 ///
 /// Matches CPython (`python311.dll`, `python313t.dll`, `python312_d.dll`, MinGW `libpython3.9.dll`)
 /// and PyPy (`libpypy39-c.dll`) interpreter DLLs that should never be bundled.
-fn is_python_dll(name: &str) -> bool {
+pub(super) fn is_python_dll(name: &str) -> bool {
     static PYTHON_DLL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
             r"^(?:(?:python[0-9]+|libpython3(?:\.[0-9]+)?)t?(?:_d)?|libpypy.*-c)\.dll$",
@@ -383,21 +396,35 @@ fn is_system_dll(name: &str, realpath: Option<&Path>, is_pypy: bool) -> bool {
 ///
 /// # Errors
 ///
+/// Returns an error if a standalone binary depends on the Python runtime.
 /// Returns an error if two different DLLs share the same basename (case-insensitive),
 /// as this would cause ambiguous patching. This can happen when dependencies pull
 /// in different versions of the same library from different paths.
 pub fn find_external_libs(
-    artifact: impl AsRef<Path>,
+    artifact: &Path,
     ld_paths: Vec<PathBuf>,
     is_pypy: bool,
+    python_linkage: PythonLinkage,
 ) -> Result<Vec<lddtree::Library>> {
     let dep_analyzer = lddtree::DependencyAnalyzer::default().library_paths(ld_paths);
-    let deps = dep_analyzer.analyze(&artifact).with_context(|| {
-        format!(
-            "Failed to analyze dependencies for {}",
-            artifact.as_ref().display()
-        )
-    })?;
+    let deps = dep_analyzer
+        .analyze(artifact)
+        .with_context(|| format!("Failed to analyze dependencies for {}", artifact.display()))?;
+    // lddtree includes transitive imports even when the DLL isn't on disk.
+    // Check them before is_system_dll excludes Python from the bundle.
+    if python_linkage == PythonLinkage::StandaloneBin
+        && let Some(runtime) = deps
+            .libraries
+            .keys()
+            .find(|name| is_python_dll(&name.to_ascii_lowercase()))
+    {
+        let via = deps
+            .libraries
+            .values()
+            .find(|lib| lib.needed.contains(runtime))
+            .map(|lib| lib.name.as_str());
+        return Err(standalone_python_error(artifact, runtime, via));
+    }
     let mut ext_libs = Vec::new();
     // Track (lowercase_name -> realpath) to detect collisions
     let mut seen: HashMap<String, PathBuf> = HashMap::new();
@@ -438,6 +465,35 @@ pub fn find_external_libs(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[rstest::rstest]
+    #[case("PYTHON399t.DLL")]
+    #[case("libpython3.9.dll")]
+    fn transitive_python_linkage(#[case] runtime: &str) {
+        // Use the launcher's PE import table to build tool.exe -> helper.dll -> Python.
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("tool.exe");
+        let helper = dir.path().join("helper.dll");
+        for (path, dependency) in [(&tool, "helper.dll"), (&helper, runtime)] {
+            fs_err::copy("test-data/py.exe", path).unwrap();
+            crate::auditwheel::pe_patch::replace_needed(path, &[("VCRUNTIME140.dll", dependency)])
+                .unwrap();
+        }
+        crate::auditwheel::check_standalone_bin(&tool).unwrap();
+        let audit = |linkage| find_external_libs(&tool, vec![], false, linkage);
+        let err = audit(PythonLinkage::StandaloneBin).unwrap_err().to_string();
+        assert!(err.contains("tool.exe"), "{err}");
+        assert!(err.contains("helper.dll"), "{err}");
+        assert!(err.contains(runtime), "{err}");
+
+        // Even a resolvable runtime should never be bundled.
+        fs_err::copy("test-data/py.exe", dir.path().join(runtime)).unwrap();
+        for linkage in [PythonLinkage::Allowed, PythonLinkage::Library] {
+            let libs = audit(linkage).unwrap();
+            assert_eq!(libs.len(), 1);
+            assert_eq!(libs[0].name, "helper.dll");
+        }
+    }
 
     #[test]
     fn test_api_set_dlls() {
@@ -526,7 +582,10 @@ mod tests {
 
     #[test]
     fn test_init_py_patch_depth_1() {
-        let repairer = WindowsRepairer { is_pypy: false };
+        let repairer = WindowsRepairer {
+            is_pypy: false,
+            python_linkage: PythonLinkage::Library,
+        };
         let patch = repairer.init_py_patch("mypackage.libs", 1).unwrap();
         assert!(patch.contains("# start maturin patch"));
         assert!(patch.contains("# end maturin patch"));
@@ -538,7 +597,10 @@ mod tests {
 
     #[test]
     fn test_init_py_patch_depth_2() {
-        let repairer = WindowsRepairer { is_pypy: false };
+        let repairer = WindowsRepairer {
+            is_pypy: false,
+            python_linkage: PythonLinkage::Library,
+        };
         let patch = repairer.init_py_patch("mypackage.libs", 2).unwrap();
         assert!(patch.contains(r#"os.pardir, os.pardir, "mypackage.libs""#));
     }

@@ -73,7 +73,13 @@ impl<'m> BindingGenerator for BinBindingGenerator<'m> {
             let real_bin_dir = self.metadata.get_scripts_platlib_dir();
             let shim_path = real_bin_dir.join(&bin_name);
             let shim_path_str = shim_path.to_slash_lossy();
-            let libs_dir_name = self.metadata.get_distribution_escaped() + ".libs";
+            let libs_dir_name = if crate::auditwheel::places_windows_dlls_at_root(&context.project)
+            {
+                // A top-level .pyd and the executable share the DLLs in platlib.
+                ".".to_owned()
+            } else {
+                self.metadata.get_distribution_escaped() + ".libs"
+            };
 
             // On Windows, bin_name includes `.exe`. The shim script must NOT
             // have an `.exe` extension — otherwise Windows treats it as a PE
@@ -328,6 +334,27 @@ mod tests {
             !out_win
                 .additional_files
                 .contains_key(&PathBuf::from("my_tool-1.0.data/scripts/my-tool.exe"))
+        );
+
+        let mut mixed = crate::build_orchestrator::tests::synthetic_pyo3_context(
+            tmp.path(),
+            win_ctx.project.target.clone(),
+            None,
+            Vec::new(),
+        );
+        mixed.project.project_layout.placement = crate::ExtensionPlacement::TopLevel;
+        let mixed_out = gen_win
+            .generate_bindings(&mixed, &make_artifact("my-tool.exe"), Path::new(""))
+            .unwrap();
+        let ArchiveSource::Generated(shim) =
+            &mixed_out.additional_files[Path::new("my_tool-1.0.data/scripts/my-tool")]
+        else {
+            panic!("expected generated shim");
+        };
+        assert!(
+            std::str::from_utf8(&shim.data)
+                .unwrap()
+                .contains("libs_dir = os.path.join(platlib, \".\")")
         );
 
         // 3. Non-shim mode places binary directly in .data/scripts with no extra files

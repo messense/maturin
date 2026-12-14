@@ -543,6 +543,22 @@ class TestRunMaturinAndHooks(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 1)
             self.assertIn("Cargo, the Rust package manager, is not installed", stderr.getvalue())
 
+    def test_cffi_build_dependency_for_target_bindings(self) -> None:
+        cli = {"name": "cli", "bindings": "bin"}
+        for config, expected in [
+            ({"targets": [cli, {"name": "lib", "bindings": "cffi"}]}, True),
+            ({"targets": [cli, {"name": "lib"}], "bindings": "cffi"}, True),
+            ({"targets": [cli, {"name": "lib"}]}, False),
+            ({"targets": [cli, {"name": "other", "kind": "bin"}], "bindings": "cffi"}, False),
+            ({"targets": [cli, {"name": "lib"}], "bindings": "pyo3"}, False),
+            ({"targets": [{"name": "lib"}]}, False),
+        ]:
+            with self.subTest(config=config), mock.patch.object(maturin, "get_config", return_value=config), mock.patch(
+                "platform.python_implementation", return_value="CPython"
+            ):
+                self.assertEqual("cffi" in maturin.get_requires_for_build_wheel(), expected)
+                self.assertEqual("cffi" in maturin.get_requires_for_build_editable(), expected)
+
     def test_cffi_build_dependency_respects_binding_overrides(self) -> None:
         for binding, settings, env, expected in [
             ("pyo3", {"maturin.build-args": "-b cffi"}, "-b bin", True),

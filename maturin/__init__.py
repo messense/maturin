@@ -369,11 +369,20 @@ def _bindings_override(args: list[str]) -> str | None:
 
 
 def get_requires_for_build_wheel(config_settings: Mapping[str, Any] | None = None) -> list[str]:
+    config = get_config()
+    targets = config.get("targets", [])
     override = _bindings_override(get_maturin_pep517_args(config_settings))
     if override is not None:
         uses_cffi = override == "cffi"
+    elif any("bindings" in target for target in targets):
+        # As with the project binding, only an explicit CFFI library needs cffi
+        # up front. Maturin installs it on demand for an autodetected one.
+        uses_cffi = any(
+            target.get("kind") != "bin" and target.get("bindings", config.get("bindings")) == "cffi"
+            for target in targets
+        )
     else:
-        uses_cffi = get_config().get("bindings") == "cffi"
+        uses_cffi = config.get("bindings") == "cffi"
     if uses_cffi and platform.python_implementation() != "PyPy":
         requirements = ["cffi"]
     else:

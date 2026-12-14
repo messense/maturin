@@ -562,22 +562,34 @@ pub(super) fn find_all(
 
     // Fallback: try `python3` and `python` for environments like pyenv
     // where only the generic name is available (fixes #2312)
-    if available_versions.is_empty() {
-        for name in &["python3", "python"] {
-            if let Some(version) = check_executable(name, target, bridge)?.filter(|v| {
-                v.major == 3
-                    && v.minor >= bridge.minimal_python_minor_version()
-                    && requires_python.is_none_or(|req| {
-                        req.contains(&Version::new([v.major as u64, v.minor as u64]))
-                    })
-            }) {
-                available_versions.push(version);
-                break;
-            }
-        }
+    if available_versions.is_empty()
+        && let Some(version) = generic_interpreters(target, bridge, requires_python).next()
+    {
+        available_versions.push(version?);
     }
 
     Ok(available_versions)
+}
+
+/// Probe generic names lazily so a rejected `python3` can fall through to `python`.
+pub(crate) fn generic_interpreters(
+    target: &Target,
+    bridge: &BridgeModel,
+    requires_python: Option<&VersionSpecifiers>,
+) -> impl Iterator<Item = Result<PythonInterpreter>> {
+    ["python3", "python"].into_iter().filter_map(move |name| {
+        check_executable(name, target, bridge)
+            .map(|candidate| {
+                candidate.filter(|v| {
+                    v.major == 3
+                        && v.minor >= bridge.minimal_python_minor_version()
+                        && requires_python.is_none_or(|req| {
+                            req.contains(&Version::new([v.major as u64, v.minor as u64]))
+                        })
+                })
+            })
+            .transpose()
+    })
 }
 
 /// Checks that given list of executables are all valid python interpreters,

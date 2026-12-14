@@ -463,7 +463,7 @@ pub fn develop(develop_options: DevelopOptions, venv_dir: &Path) -> Result<()> {
             &build_context.python.interpreter,
             &python,
             &build_context.project.target,
-            build_context.project.bridge(),
+            build_context.project.wheel_bridge(),
         )?;
 
         let uv_info = match uv_discovery(uv, is_uv_venv(venv_dir), is_pixi_venv(venv_dir)) {

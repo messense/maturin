@@ -50,7 +50,7 @@ pub use crate::bridge::{
 };
 pub use crate::build_context::{
     ArtifactContext, BuildContext, BuildContextBuilder, BuiltArtifactTag, BuiltWheel,
-    PlatformContext, ProjectContext, PythonContext,
+    CompileTarget, PlatformContext, ProjectContext, PythonContext,
 };
 pub use crate::build_options::{BuildOptions, OutputOptions, PlatformOptions, PythonOptions};
 pub use crate::build_orchestrator::BuildOrchestrator;

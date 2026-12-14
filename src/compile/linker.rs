@@ -123,7 +123,7 @@ pub(super) fn configure_platform_linker_args(
 /// See https://github.com/PyO3/maturin/issues/1080
 ///
 /// Not used on iOS, where extension modules link against `Python.framework`.
-fn configure_macos_pyo3_linker_args(rustflags: &mut cargo_config2::Flags) {
+pub(super) fn configure_macos_pyo3_linker_args(rustflags: &mut cargo_config2::Flags) {
     let has_undefined = rustflags
         .flags
         .iter()

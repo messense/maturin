@@ -1,9 +1,7 @@
 mod layout;
 mod wheel;
 
-use super::{
-    BuildOrchestrator, extract_bin_artifacts, extract_cdylib_artifact, should_use_bin_shim,
-};
+use super::{BuildOrchestrator, extract_artifact, should_use_bin_shim};
 use crate::artifact::CargoOutputState;
 use crate::auditwheel::AuditedArtifact;
 use crate::binding_generator::Pyo3BindingGenerator;
@@ -327,6 +325,7 @@ impl TestProject<'_> {
         ctx.artifact.generate_stubs = generate_stubs;
 
         let mut audited = [AuditedArtifact {
+            is_bin: false,
             artifact: BuildArtifact {
                 path: self.harness.dummy_cdylib.clone(),
                 import_lib_path: None,

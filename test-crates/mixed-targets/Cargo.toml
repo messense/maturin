@@ -1,0 +1,11 @@
+[package]
+name = "mixed-targets"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "my_library"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = { version = "0.29.0", features = ["abi3-py39", "auto-initialize"] }

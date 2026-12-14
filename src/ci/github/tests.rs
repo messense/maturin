@@ -2,7 +2,7 @@ use expect_test::expect_file;
 use semver::Version;
 
 use super::{generate_github, generate_github_from_cli, resolve_config};
-use crate::ci::{GenerateCI, Platform};
+use crate::ci::{CiTargets, GenerateCI, Platform};
 use crate::pyproject_toml::{CIConfigOverrides, GitHubCIConfig, PlatformCIConfig, TargetCIConfig};
 use crate::{BridgeModel, PyO3, StableAbi, bridge::PyO3Crate};
 
@@ -65,7 +65,7 @@ fn render_with_config(
     bridge: &BridgeModel,
     sdist: bool,
 ) -> String {
-    let resolved = resolve_config(cli, github_config, bridge).unwrap();
+    let resolved = resolve_config(cli, github_config, CiTargets::legacy(bridge)).unwrap();
     generate_github(cli, &resolved, PROJECT_NAME, bridge, sdist, None).unwrap()
 }
 
@@ -138,13 +138,170 @@ fn test_generate_github_bin_skips_cli_emscripten() {
         platforms: vec![Platform::Emscripten],
         ..Default::default()
     };
-    let resolved = resolve_config(&cli, None, &BridgeModel::Bin(None)).unwrap();
+    let resolved = resolve_config(&cli, None, CiTargets::LegacyBin).unwrap();
 
     assert!(
         !resolved
             .platform_targets
             .contains_key(&Platform::Emscripten)
     );
+}
+
+#[test]
+fn legacy_bin_all_keeps_default_platforms() {
+    let mut cli = GenerateCI {
+        platforms: vec![Platform::All],
+        ..Default::default()
+    };
+    let render = |cli: &GenerateCI| {
+        generate_github_from_cli(cli, PROJECT_NAME, &BridgeModel::Bin(None), false).unwrap()
+    };
+    let all = render(&cli);
+    assert!(all.contains("  windows:\n"));
+    assert!(!all.contains("  android:\n"));
+    assert!(!all.contains("  emscripten:\n"));
+    cli.platforms.push(Platform::Android);
+    assert!(render(&cli).contains("  android:\n"));
+}
+
+#[test]
+fn test_generate_github_mixed_targets() -> anyhow::Result<()> {
+    use fs_err as fs;
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::create_dir(root.join("src"))?;
+    fs::write(root.join("src/lib.rs"), "")?;
+    fs::write(root.join("src/main.rs"), "fn main() {}")?;
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"
+        [package]
+        name = "cli"
+        version = "0.1.0"
+        edition = "2021"
+        [lib]
+        name = "ext"
+        crate-type = ["cdylib"]
+        [dependencies]
+        pyo3 = { path = "pyo3", features = ["abi3-py39"] }
+        "#,
+    )?;
+    // Only Cargo metadata is needed, so keep the test independent of crates.io.
+    fs::create_dir_all(root.join("pyo3/src"))?;
+    fs::write(root.join("pyo3/src/lib.rs"), "")?;
+    fs::write(
+        root.join("pyo3/Cargo.toml"),
+        r#"
+        [package]
+        name = "pyo3"
+        version = "0.29.0"
+        edition = "2021"
+        [features]
+        abi3-py39 = []
+        "#,
+    )?;
+
+    let generate = |binary: &str, platforms| -> anyhow::Result<String> {
+        fs::write(
+            root.join("pyproject.toml"),
+            format!(
+                r#"
+                [build-system]
+                requires = ["maturin>=1.0,<2.0"]
+                build-backend = "maturin"
+                [tool.maturin]
+                targets = [{{ name = "ext", bindings = "pyo3" }}, {binary}]
+                [tool.maturin.generate-ci.github.linux]
+                [tool.maturin.generate-ci.github.emscripten]
+                "#
+            ),
+        )?;
+        GenerateCI {
+            manifest_path: Some(root.join("Cargo.toml")),
+            platforms,
+            ..Default::default()
+        }
+        .generate()
+    };
+
+    let standalone = r#"{ name = "cli", bindings = "bin" }"#;
+    let all = generate(standalone, vec![Platform::All])?;
+    assert!(all.contains("  windows:\n"));
+    assert!(all.contains("  android:\n"));
+    assert!(!all.contains("  emscripten:\n"));
+    assert!(all.contains("actions/setup-python"));
+    assert!(all.contains("Build free-threaded wheels"));
+    assert!(!all.contains("--find-interpreter"));
+
+    let explicit = generate(standalone, vec![Platform::Macos, Platform::Emscripten])?;
+    assert!(explicit.contains("  macos:\n"));
+    assert!(!explicit.contains("  emscripten:\n"));
+
+    let configured = generate(standalone, vec![])?;
+    assert!(configured.contains("  linux:\n"));
+    assert!(!configured.contains("  windows:\n"));
+    assert!(!configured.contains("  emscripten:\n"));
+
+    let embedding = generate(
+        r#"{ name = "cli", bindings = "pyo3" }"#,
+        vec![Platform::All],
+    )?;
+    assert!(embedding.contains("--find-interpreter"));
+    assert!(embedding.contains("  android:\n"));
+    assert!(!embedding.contains("Build free-threaded wheels"));
+    assert!(!embedding.contains("  emscripten:\n"));
+
+    // The binary still exists in Cargo metadata but is no longer selected.
+    let extension = generate("", vec![Platform::All])?;
+    assert!(extension.contains("  emscripten:\n"));
+    assert!(extension.contains("Build free-threaded wheels"));
+
+    let manifest = root.join("Cargo.toml");
+    let original = fs::read_to_string(&manifest)?;
+    let config = root.join("pyproject.toml");
+    let ci = GenerateCI {
+        manifest_path: Some(manifest.clone()),
+        ..Default::default()
+    };
+    let autodetect = r#"
+        [build-system]
+        requires = ["maturin>=1.0,<2.0"]
+        build-backend = "maturin"
+        [tool.maturin]
+        targets = [{ name = "ext" }, { name = "cli", bindings = "bin" }]
+    "#;
+    fs::write(&config, autodetect)?;
+    fs::write(&manifest, original.split("[dependencies]").next().unwrap())?;
+    let cffi = ci.generate()?;
+    fs::write(
+        &manifest,
+        original.replace("[dependencies]", "[dev-dependencies]"),
+    )?;
+    assert_eq!(ci.generate()?, cffi);
+
+    fs::write(&manifest, &original)?;
+    let stable = ci.generate()?;
+    fs::write(
+        &manifest,
+        original.replace("path =", "optional = true, path ="),
+    )?;
+    let conditional =
+        format!("{autodetect}\nfeatures = [{{ feature = 'pyo3', python-version = '>=3.9' }}]\n");
+    fs::write(&config, &conditional)?;
+    assert_eq!(ci.generate()?, stable);
+    fs::write(
+        &config,
+        conditional.replace("\"ext\"", "\"ext\", bindings = 'pyo3'"),
+    )?;
+    assert_eq!(ci.generate()?, stable);
+    fs::write(
+        &config,
+        autodetect.replace("\"bin\"", "\"pyo3\"")
+            + "\nfeatures = [{ feature = 'pyo3', python-version = '>=3.9' }]\n",
+    )?;
+    assert!(ci.generate()?.contains("--find-interpreter"));
+    Ok(())
 }
 
 #[test]
@@ -251,8 +408,7 @@ fn test_generate_github_pyproject_cli_override() {
         platforms: vec![Platform::Windows],
         ..Default::default()
     };
-    let bridge = BridgeModel::Bin(None);
-    let resolved = resolve_config(&cli, Some(&github_config), &bridge).unwrap();
+    let resolved = resolve_config(&cli, Some(&github_config), CiTargets::LegacyBin).unwrap();
 
     assert!(resolved.platform_targets.contains_key(&Platform::Windows));
     assert!(!resolved.platform_targets.contains_key(&Platform::ManyLinux));
@@ -272,8 +428,7 @@ fn test_generate_github_pyproject_booleans_from_config() {
     };
 
     let cli = GenerateCI::default();
-    let bridge = BridgeModel::Bin(None);
-    let resolved = resolve_config(&cli, Some(&github_config), &bridge).unwrap();
+    let resolved = resolve_config(&cli, Some(&github_config), CiTargets::LegacyBin).unwrap();
 
     assert!(resolved.pytest);
     assert!(resolved.zig);
@@ -295,8 +450,7 @@ fn test_generate_github_pyproject_cli_bool_override() {
         skip_attestation: true,
         ..Default::default()
     };
-    let bridge = BridgeModel::Bin(None);
-    let resolved = resolve_config(&cli, Some(&github_config), &bridge).unwrap();
+    let resolved = resolve_config(&cli, Some(&github_config), CiTargets::LegacyBin).unwrap();
 
     assert!(resolved.pytest);
     assert!(resolved.zig);
@@ -315,8 +469,7 @@ fn test_generate_github_pyproject_mutual_exclusion_error() {
     };
 
     let cli = GenerateCI::default();
-    let bridge = BridgeModel::Bin(None);
-    let result = resolve_config(&cli, Some(&github_config), &bridge);
+    let result = resolve_config(&cli, Some(&github_config), CiTargets::LegacyBin);
     assert!(result.is_err());
     let err_msg = result.unwrap_err().to_string();
     assert!(
@@ -340,8 +493,7 @@ fn test_generate_github_pyproject_platform_level_runner() {
     };
 
     let cli = GenerateCI::default();
-    let bridge = BridgeModel::Bin(None);
-    let resolved = resolve_config(&cli, Some(&github_config), &bridge).unwrap();
+    let resolved = resolve_config(&cli, Some(&github_config), CiTargets::LegacyBin).unwrap();
     let targets = &resolved.platform_targets[&Platform::ManyLinux];
 
     assert_eq!(targets.len(), 2);
@@ -365,7 +517,7 @@ fn test_generate_github_pyproject_uniform_manylinux() {
 
     let cli = GenerateCI::default();
     let bridge = pyo3_bridge(None);
-    let resolved = resolve_config(&cli, Some(&github_config), &bridge).unwrap();
+    let resolved = resolve_config(&cli, Some(&github_config), CiTargets::Library).unwrap();
     let conf = generate_github(&cli, &resolved, PROJECT_NAME, &bridge, false, None).unwrap();
 
     assert!(conf.contains("          manylinux: 2_28\n"));
@@ -423,7 +575,7 @@ fn test_generate_github_trusted_publishing_no_environment() {
 
     let cli = GenerateCI::default();
     let bridge = pyo3_bridge(None);
-    let resolved = resolve_config(&cli, Some(&github_config), &bridge).unwrap();
+    let resolved = resolve_config(&cli, Some(&github_config), CiTargets::Library).unwrap();
     assert!(resolved.trusted_publishing);
     assert!(resolved.publishing_environment.is_none());
 
@@ -437,7 +589,7 @@ fn test_generate_github_trusted_publishing_no_environment() {
 fn test_generate_github_min_python_minor() {
     let cli = GenerateCI::default();
     let bridge = pyo3_bridge(None);
-    let resolved = resolve_config(&cli, None, &bridge).unwrap();
+    let resolved = resolve_config(&cli, None, CiTargets::Library).unwrap();
 
     // Test with min_python_minor = 14
     let conf = generate_github(&cli, &resolved, PROJECT_NAME, &bridge, false, Some(14)).unwrap();
@@ -471,7 +623,7 @@ fn test_generate_github_duplicate_arch_preserves_distinct_overrides() {
     let resolved = resolve_config(
         &GenerateCI::default(),
         Some(&github_config),
-        &pyo3_bridge(None),
+        CiTargets::Library,
     )
     .unwrap();
     let targets = &resolved.platform_targets[&Platform::ManyLinux];

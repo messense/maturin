@@ -5,13 +5,13 @@ mod universal2;
 
 pub use inspect::warn_missing_py_init;
 
-use crate::BuildContext;
 use crate::PythonInterpreter;
 use crate::artifact::{BuildArtifact, CargoOutputState, LIB_CRATE_TYPES};
 use crate::pgo::PgoPhase;
 #[cfg(feature = "zig")]
 use crate::target::PlatformTag;
 use crate::target::RUST_1_64_0;
+use crate::{BridgeModel, BuildContext, CompileTarget};
 use anyhow::{Context, Result, anyhow, bail};
 use cargo_metadata::CrateType;
 use fs_err as fs;
@@ -54,13 +54,28 @@ pub struct CompileResult {
     pub out_dirs: HashMap<String, PathBuf>,
 }
 
+/// Prefer the extension's OUT_DIR for package-level includes regardless of build order.
+pub(crate) fn merge_out_dirs(
+    out_dirs: &mut HashMap<String, PathBuf>,
+    target: &cargo_metadata::Target,
+    dirs: HashMap<String, PathBuf>,
+) {
+    if target.is_bin() {
+        for (name, dir) in dirs {
+            out_dirs.entry(name).or_insert(dir);
+        }
+    } else {
+        out_dirs.extend(dirs);
+    }
+}
+
 /// Builds the rust crate into a native module (i.e. an .so or .dll) for a
 /// specific python version. Returns a mapping from crate type (e.g. cdylib)
 /// to artifact location.
 pub fn compile(
     context: &BuildContext,
     python_interpreter: Option<&PythonInterpreter>,
-    targets: &[cargo_metadata::Target],
+    targets: &[CompileTarget],
 ) -> Result<CompileResult> {
     compile_with_pgo(context, python_interpreter, targets, None)
 }
@@ -69,7 +84,7 @@ pub fn compile(
 pub(crate) fn compile_with_pgo(
     context: &BuildContext,
     python_interpreter: Option<&PythonInterpreter>,
-    targets: &[cargo_metadata::Target],
+    targets: &[CompileTarget],
     pgo_phase: Option<&PgoPhase>,
 ) -> Result<CompileResult> {
     if context.project.universal2 {
@@ -79,20 +94,52 @@ pub(crate) fn compile_with_pgo(
     }
 }
 
+/// Cargo reruns build scripts in the same OUT_DIR when PyO3's environment
+/// changes. Repair and package includes still need those files after all
+/// targets have built, so keep incompatible builds in separate caches.
+fn isolated_target_dir(context: &BuildContext, selected: &CompileTarget) -> Option<PathBuf> {
+    let project = &context.project;
+    let cache = match (project.bridge(), &selected.bridge) {
+        (bridge, BridgeModel::Bin(Some(_))) if !bridge.is_bin() => "maturin-embedding",
+        // MSVC emits foo.pdb for both foo.dll and foo.exe. Cargo can
+        // overwrite the extension's symbols before we write the wheel.
+        (BridgeModel::PyO3(_), BridgeModel::Bin(None))
+            if project.target.is_windows()
+                && context.artifact.include_debuginfo
+                && project.compile_targets.iter().any(|lib| {
+                    !lib.target.is_bin()
+                        && lib
+                            .target
+                            .name
+                            .eq_ignore_ascii_case(&selected.target.name.replace('-', "_"))
+                }) =>
+        {
+            "maturin-standalone"
+        }
+        // Standalone bins reuse a PyO3 extension's configuration, but not
+        // that of an embedding binary or a non-PyO3 library.
+        (
+            BridgeModel::Bin(Some(_)) | BridgeModel::Cffi | BridgeModel::UniFfi,
+            BridgeModel::Bin(None),
+        ) => "maturin-standalone",
+        _ => return None,
+    };
+    Some(project.target_dir.join(cache))
+}
+
 pub(super) fn compile_targets(
     context: &BuildContext,
     python_interpreter: Option<&PythonInterpreter>,
-    targets: &[cargo_metadata::Target],
+    targets: &[CompileTarget],
     pgo_phase: Option<&PgoPhase>,
 ) -> Result<CompileResult> {
     let mut artifacts = Vec::with_capacity(targets.len());
     let mut out_dirs = HashMap::new();
-    for cargo_target in targets {
-        let build_command =
-            cargo_build_command(context, python_interpreter, cargo_target, pgo_phase)?;
-        let (target_artifacts, target_out_dirs) = compile_target(context, build_command)?;
+    for selected in targets {
+        let build_command = cargo_build_command(context, python_interpreter, selected, pgo_phase)?;
+        let (target_artifacts, target_out_dirs) = compile_target(context, selected, build_command)?;
         artifacts.push(target_artifacts);
-        out_dirs.extend(target_out_dirs);
+        merge_out_dirs(&mut out_dirs, &selected.target, target_out_dirs);
     }
     Ok(CompileResult {
         artifacts,
@@ -103,7 +150,7 @@ pub(super) fn compile_targets(
 fn cargo_build_command(
     context: &BuildContext,
     python_interpreter: Option<&PythonInterpreter>,
-    cargo_target: &cargo_metadata::Target,
+    selected: &CompileTarget,
     pgo_phase: Option<&PgoPhase>,
 ) -> Result<Command> {
     let manifest_dir = context
@@ -115,7 +162,7 @@ fn cargo_build_command(
     cargo_build_command_with_config(
         context,
         python_interpreter,
-        cargo_target,
+        selected,
         pgo_phase,
         &cargo_config,
     )
@@ -124,12 +171,12 @@ fn cargo_build_command(
 fn cargo_build_command_with_config(
     context: &BuildContext,
     python_interpreter: Option<&PythonInterpreter>,
-    cargo_target: &cargo_metadata::Target,
+    selected: &CompileTarget,
     pgo_phase: Option<&PgoPhase>,
     cargo_config: &cargo_config2::Config,
 ) -> Result<Command> {
-    use crate::pyproject_toml::{FeatureConditionEnv, FeatureSpec};
-
+    let cargo_target = &selected.target;
+    let bridge_model = &selected.bridge;
     let target = &context.project.target;
 
     let explicit_target = target.user_specified || pgo_phase.is_some();
@@ -139,31 +186,14 @@ fn cargo_build_command_with_config(
         None
     };
 
-    let mut cargo_options = context.project.cargo_options.clone();
-    // Resolve conditional features based on the target Python version and implementation
-    if let Some(interpreter) = python_interpreter {
-        let env = FeatureConditionEnv {
-            major: interpreter.major,
-            minor: interpreter.minor,
-            implementation_name: &interpreter.implementation_name,
-        };
-        let extra = FeatureSpec::resolve_conditional(&context.project.conditional_features, &env);
-        if !extra.is_empty() {
-            debug!(
-                "Enabling conditional features for Python {} {}.{}: {}",
-                interpreter.implementation_name,
-                interpreter.major,
-                interpreter.minor,
-                extra.join(", ")
-            );
-            for feature in extra {
-                if !cargo_options.features.contains(&feature) {
-                    cargo_options.features.push(feature);
-                }
-            }
-        }
+    let mut cargo_options = context.cargo_options_for(python_interpreter);
+    if let Some(dir) = isolated_target_dir(context, selected) {
+        // build.build-dir is independent of --target-dir. A final --config
+        // takes precedence over both the user's --config and the environment.
+        let path = toml::Value::try_from(&dir)?;
+        cargo_options.config.push(format!("build.build-dir={path}"));
+        cargo_options.target_dir = Some(dir);
     }
-
     let mut cargo_rustc = cargo_options.into_rustc_options(explicit_target_triple);
     cargo_rustc.message_format = vec!["json-render-diagnostics".to_string()];
 
@@ -201,7 +231,6 @@ fn cargo_build_command_with_config(
         }
     }
 
-    let bridge_model = context.project.bridge();
     configure_bin_lib_flags(
         &mut cargo_rustc,
         &mut rustflags,
@@ -232,13 +261,60 @@ fn cargo_build_command_with_config(
 
     configure_debuginfo_flags(&mut rustflags, target, context.artifact.include_debuginfo)?;
 
+    // Cargo still builds normal PyO3 dependencies for `--bin`. A host-only
+    // dependency must not put build scripts into extension-module mode.
+    let project = &context.project;
+    let standalone =
+        matches!(bridge_model, BridgeModel::Bin(None)) && project.has_target_bindings();
+    let dependency;
+    let pyo3_bridge = if bridge_model.is_pyo3() {
+        bridge_model
+    } else if project.bridge().is_pyo3() {
+        project.bridge()
+    } else if standalone
+        && !project.wheel_bridge().is_pyo3()
+        && project
+            .cargo_metadata
+            .packages
+            .iter()
+            .any(|p| p.name == "pyo3-ffi" || p.name == "pyo3")
+    {
+        // With `-b bin` no selected bridge describes the companion cdylib.
+        // Inspect the active wheel features for this architecture only.
+        let mut options = context.cargo_options_for(python_interpreter);
+        options.target = Some(crate::TargetTriple::Regular(target_triple.to_owned()));
+        let features = crate::bridge::scoped_dependency_features(
+            &project.cargo_metadata,
+            &options,
+            "normal,no-proc-macro",
+        )?;
+        let deps = crate::bridge::CrateDependencies::from_scoped_features(
+            &project.cargo_metadata,
+            features,
+        )?;
+        dependency = BridgeModel::Bin(crate::bridge::find_pyo3_bindings(
+            &project.cargo_metadata,
+            &deps,
+            None,
+        )?);
+        &dependency
+    } else {
+        project.wheel_bridge()
+    };
+    let standalone_with_pyo3 = standalone && pyo3_bridge.is_pyo3();
+    if standalone_with_pyo3 && target.is_macos() {
+        linker::configure_macos_pyo3_linker_args(&mut rustflags);
+    }
+
     let mut build_command =
         create_build_command(context, cargo_rustc, target_triple, explicit_target)?;
     // Prevent PEP 517 IPC variables from leaking into build scripts or nested builds.
     build_command
         .env_remove("MATURIN_PEP517_METADATA_DIR")
         .env_remove("MATURIN_PEP517_RESULT_FILE");
-    if bridge_model.is_bin() {
+    if standalone_with_pyo3 {
+        build_command.env("PYO3_BUILD_EXTENSION_MODULE", "1");
+    } else if bridge_model.is_bin() {
         build_command.env_remove("PYO3_BUILD_EXTENSION_MODULE");
     }
 
@@ -246,13 +322,17 @@ fn cargo_build_command_with_config(
         build_command.env("CARGO_ENCODED_RUSTFLAGS", rustflags.encode()?);
     }
 
+    let python_interpreter = if standalone_with_pyo3 {
+        python_interpreter.or_else(|| context.python.interpreter.first())
+    } else {
+        python_interpreter
+    };
     configure_pyo3_env(
         &mut build_command,
         context,
         python_interpreter,
-        bridge_model,
-        target,
-        target_triple,
+        pyo3_bridge,
+        env::var_os("PYO3_CONFIG_FILE").as_deref().map(Path::new),
     )?;
 
     Ok(build_command)
@@ -384,6 +464,7 @@ fn create_build_command(
 
 fn compile_target(
     context: &BuildContext,
+    selected: &CompileTarget,
     mut build_command: Command,
 ) -> Result<(HashMap<CrateType, BuildArtifact>, HashMap<String, PathBuf>)> {
     debug!("Running {:?}", build_command);
@@ -409,7 +490,10 @@ fn compile_target(
     let remap_cross_path = |filename: cargo_metadata::camino::Utf8PathBuf| -> PathBuf {
         if using_cross && let Ok(rel) = Path::new(filename.as_str()).strip_prefix("/target") {
             // Convert cross target path in docker back to path on host
-            context.project.target_dir.join(rel)
+            isolated_target_dir(context, selected)
+                .as_ref()
+                .unwrap_or(&context.project.target_dir)
+                .join(rel)
         } else {
             filename.into()
         }
@@ -574,9 +658,7 @@ mod tests {
     use crate::{BridgeModel, PythonInterpreter, Target};
     use fs_err as fs;
     use std::collections::HashMap;
-    #[cfg(feature = "zig")]
-    use std::path::Path;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn pyo3_bridge_with_version(
         version: semver::Version,
@@ -991,6 +1073,371 @@ mod tests {
             "PyInit__core",
             "PyModExport__core"
         ));
+    }
+
+    #[rstest::rstest]
+    #[case("dependencies", true)]
+    #[case("build-dependencies", false)]
+    #[case("dev-dependencies", false)]
+    fn standalone_compiles_only_normal_pyo3_dependencies(
+        #[case] section: &str,
+        #[case] needs_config: bool,
+    ) {
+        use clap::Parser;
+        use std::ffi::OsStr;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = tmp.path().join("Cargo.toml");
+        fs::write(
+            &manifest,
+            format!(
+                r#"
+            [package]
+            name = "tool"
+            version = "0.1.0"
+            edition = "2021"
+            [lib]
+            crate-type = ["cdylib", "rlib"]
+            [{section}]
+            pyo3 = "0.29.0"
+        "#
+            ),
+        )
+        .unwrap();
+        fs::create_dir(tmp.path().join("src")).unwrap();
+        fs::write(tmp.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(tmp.path().join("src/lib.rs"), "").unwrap();
+        fs::write(tmp.path().join("build.rs"), "fn main() {}\n").unwrap();
+        fs::write(tmp.path().join("pyproject.toml"), r#"
+            [build-system]
+            requires = ["maturin"]
+            build-backend = "maturin"
+            [tool.maturin]
+            targets = [{name = "tool", kind = "cdylib", bindings = "pyo3"}, {name = "tool", kind = "bin", bindings = "bin"}]
+        "#).unwrap();
+        let mut options = crate::BuildOptions::try_parse_from([
+            "build",
+            "-b",
+            "bin",
+            "--manifest-path",
+            manifest.to_str().unwrap(),
+            "--target",
+            if cfg!(target_arch = "aarch64") {
+                "x86_64-unknown-linux-gnu"
+            } else {
+                "aarch64-unknown-linux-gnu"
+            },
+        ])
+        .unwrap();
+        if needs_config {
+            options.python.interpreter.push("python3.12".into());
+            // PEP 517 passes sys.executable, which need not encode a version.
+            let mut venv = options.clone();
+            let dir = tmp.path().join("venv");
+            let host = Target::from_target_triple(None).unwrap();
+            assert!(
+                std::process::Command::new(host.get_python())
+                    .args(["-m", "venv", "--without-pip"])
+                    .arg(&dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let executable = host.get_venv_python(&dir);
+            let expected =
+                PythonInterpreter::check_executable(&executable, &host, &BridgeModel::Bin(None))
+                    .unwrap()
+                    .unwrap();
+            venv.python.interpreter = vec![executable];
+            let build = venv.into_build_context().build().unwrap();
+            let resolved = &build.python.interpreter[0];
+            assert_eq!(resolved.minor, expected.minor);
+            assert_eq!(resolved.abiflags, expected.abiflags);
+            assert!(!resolved.runnable());
+            assert!(matches!(
+                build.project.wheel_bridge(),
+                BridgeModel::Bin(None)
+            ));
+        }
+        let context = options.into_build_context().build().unwrap();
+        assert!(matches!(
+            context.project.wheel_bridge(),
+            BridgeModel::Bin(None)
+        ));
+        let cmd =
+            super::cargo_build_command(&context, None, &context.project.compile_targets[0], None)
+                .unwrap();
+        let env: HashMap<_, _> = cmd.get_envs().collect();
+        let config = env.get(OsStr::new("PYO3_CONFIG_FILE")).copied().flatten();
+        let mode = env
+            .get(OsStr::new("PYO3_BUILD_EXTENSION_MODULE"))
+            .copied()
+            .flatten();
+        if needs_config {
+            assert_eq!(mode, Some(OsStr::new("1")));
+            assert!(
+                fs::read_to_string(config.unwrap())
+                    .unwrap()
+                    .contains("target_abi=CPython-gil_enabled-3.12")
+            );
+        } else {
+            assert_eq!(mode, None);
+            assert_eq!(config, None);
+        }
+    }
+
+    #[rstest::rstest]
+    #[case("x86_64-pc-windows-msvc", "win_amd64", "python313")]
+    #[case("x86_64-pc-windows-gnu", "mingw_x86_64_msvcrt_gnu", "libpython3.13")]
+    fn native_windows_embedding_links_versioned_python(
+        #[case] triple: &str,
+        #[case] platform: &str,
+        #[case] library: &str,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut context = embedding_cross_context(tmp.path(), "3.13");
+        context.project.target = Target::from_resolved_target_triple(triple).unwrap();
+        context.project.target.set_cross_compiling(false);
+        let mut python = interpreter(".cp313-win_amd64.pyd");
+        python.probe = Some(crate::python_interpreter::InterpreterProbe {
+            executable: r"C:\venv\Scripts\python.exe".into(),
+            platform: Some(platform.to_owned()),
+            is_prerelease: false,
+        });
+        python.lib_dir = Some(r"C:\Python313\libs".into());
+        let mut command = std::process::Command::new("cargo");
+        super::configure_pyo3_env(
+            &mut command,
+            &context,
+            Some(&python),
+            context.project.wheel_bridge(),
+            None,
+        )
+        .unwrap();
+        let path = command
+            .get_envs()
+            .find(|(k, _)| *k == "PYO3_CONFIG_FILE")
+            .unwrap()
+            .1
+            .unwrap();
+        let config = fs::read_to_string(path).unwrap();
+        assert!(
+            config
+                .lines()
+                .any(|line| line == format!("lib_name={library}")),
+            "{config}"
+        );
+        assert!(config.contains(r"lib_dir=C:\Python313\libs"), "{config}");
+    }
+
+    #[test]
+    fn windows_same_name_pdbs_use_separate_cargo_outputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut context = embedding_cross_context(tmp.path(), "3.13");
+        context.project.target =
+            Target::from_resolved_target_triple("x86_64-pc-windows-msvc").unwrap();
+        context.artifact.include_debuginfo = true;
+        let bin = context
+            .project
+            .compile_targets
+            .iter()
+            .find(|t| t.target.name == "fast")
+            .unwrap()
+            .clone();
+        assert!(super::isolated_target_dir(&context, &bin).is_none());
+        let lib = context
+            .project
+            .compile_targets
+            .iter_mut()
+            .find(|t| !t.target.is_bin())
+            .unwrap();
+        lib.target.name = bin.target.name.clone();
+        let lib = lib.clone();
+        assert_ne!(
+            super::isolated_target_dir(&context, &bin),
+            super::isolated_target_dir(&context, &lib)
+        );
+        context.artifact.include_debuginfo = false;
+        assert!(super::isolated_target_dir(&context, &bin).is_none());
+    }
+
+    #[test]
+    fn embedding_pins_missing_lib_name_in_private_user_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let context = embedding_cross_context(tmp.path(), "3.10");
+        let original = fs::read_to_string("test-crates/pyo3-mixed/pyo3-config.txt").unwrap();
+        let supplied = tmp.path().join("user.txt");
+        fs::write(&supplied, &original).unwrap();
+        let python = PythonInterpreter::from_config(
+            TargetPythonAbi::from_pyo3_config(&supplied, &context.project.target).unwrap(),
+        );
+        let embedding = context.project.wheel_bridge();
+        let config_override = |bridge| {
+            let mut cmd = std::process::Command::new("cargo");
+            super::configure_pyo3_env(&mut cmd, &context, Some(&python), bridge, Some(&supplied))
+                .unwrap();
+            cmd.get_envs()
+                .find(|(k, _)| *k == "PYO3_CONFIG_FILE")
+                .and_then(|(_, path)| path.map(PathBuf::from))
+        };
+        assert!(config_override(context.project.bridge()).is_none());
+        let original = original.trim_end();
+        for ending in ["", "\n", "\r\n"] {
+            let input = format!("{original}{ending}");
+            fs::write(&supplied, &input).unwrap();
+            let derived = fs::read_to_string(config_override(embedding).unwrap()).unwrap();
+            // PyO3 expects a key=value pair on every line, including blank lines.
+            assert_eq!(
+                derived.lines().collect::<Vec<_>>(),
+                original
+                    .lines()
+                    .chain(["lib_name=python3.10"])
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(fs::read_to_string(&supplied).unwrap(), input);
+        }
+        fs::write(&supplied, format!("{original}\nlib_name=custom")).unwrap();
+        assert!(config_override(embedding).is_none());
+    }
+
+    fn embedding_cross_context(dir: &Path, version: &str) -> crate::BuildContext {
+        use clap::Parser;
+        let triple = if cfg!(target_arch = "aarch64") {
+            "x86_64-unknown-linux-gnu"
+        } else {
+            "aarch64-unknown-linux-gnu"
+        };
+        let options = crate::BuildOptions::try_parse_from([
+            "build",
+            "--target",
+            triple,
+            "-i",
+            version,
+            "--manifest-path",
+            "test-crates/mixed-targets/Cargo.toml",
+            "--target-dir",
+            dir.to_str().unwrap(),
+        ])
+        .unwrap();
+        options.into_build_context().build().unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case("3.12", "python3.12")]
+    #[case("3.14t", "python3.14t")]
+    fn embedding_cross_links_the_selected_interpreter(
+        #[case] version: &str,
+        #[case] library: &str,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let context = embedding_cross_context(tmp.path(), version);
+        let python = &context.python.interpreter[0];
+        for selected in &context.project.compile_targets {
+            let cmd = super::cargo_build_command(&context, Some(python), selected, None).unwrap();
+            let path = cmd
+                .get_envs()
+                .find(|(k, _)| *k == "PYO3_CONFIG_FILE")
+                .unwrap()
+                .1
+                .unwrap();
+            let config = fs::read_to_string(path).unwrap();
+            if selected.target.name == "runner" {
+                assert!(
+                    config
+                        .lines()
+                        .any(|line| line == format!("lib_name={library}")),
+                    "{config}"
+                );
+            } else if version == "3.12" {
+                assert!(config.contains("target_abi=CPython-abi3-3.9"), "{config}");
+                assert!(!config.contains("lib_name="), "{config}");
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::bin_only(BridgeModel::Bin(None))]
+    #[case::cffi(BridgeModel::Cffi)]
+    #[case::uniffi(BridgeModel::UniFfi)]
+    fn cargo_build_command_shares_embedding_python_config(#[case] companion: BridgeModel) {
+        use std::ffi::OsStr;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut target = Target::from_resolved_target_triple("x86_64-pc-windows-gnu").unwrap();
+        target.set_cross_compiling(true);
+        let python = PythonInterpreter::placeholder(3, 13, &target);
+        let mut context = crate::build_orchestrator::tests::synthetic_pyo3_context(
+            tmp.path(),
+            target,
+            None,
+            vec![python.clone()],
+        );
+        let kind = if companion.is_bin() { "bin" } else { "cdylib" };
+        let metadata = crate::bridge::synthetic_metadata(
+            serde_json::json!([
+                {"name": "other", "kind": [kind], "crate_types": [kind], "src_path": "src/other.rs"},
+                {"name": "runner", "kind": ["bin"], "crate_types": ["bin"], "src_path": "src/main.rs"}
+            ]),
+            vec![("pyo3", "0.29.3", vec![]), ("pyo3-ffi", "0.29.3", vec![])],
+        );
+        let pyproject: crate::PyProjectToml = toml::from_str(&format!(
+            r#"
+            [build-system]
+            requires = []
+            build-backend = "maturin"
+            [tool.maturin]
+            targets = [
+                {{ name = "other", bindings = "{companion}" }},
+                {{ name = "runner", bindings = "pyo3" }},
+            ]
+        "#
+        ))
+        .unwrap();
+        let embedding = BridgeModel::Bin(context.project.bridge.pyo3().cloned());
+        let targets = &metadata.root_package().unwrap().targets;
+        context.project.compile_targets = vec![
+            crate::CompileTarget {
+                target: targets[0].clone(),
+                bridge: companion.clone(),
+            },
+            crate::CompileTarget {
+                target: targets[1].clone(),
+                bridge: embedding.clone(),
+            },
+        ];
+        // `-b bin` retains both binaries but no extension.
+        context.project.bridge = if companion.is_bin() {
+            embedding
+        } else {
+            companion
+        };
+        context.project.pyproject_toml = Some(pyproject);
+        context.project.cargo_metadata = metadata.into();
+
+        for selected in &context.project.compile_targets {
+            let cmd = super::cargo_build_command(&context, Some(&python), selected, None).unwrap();
+            let env: HashMap<_, _> = cmd.get_envs().collect();
+            let config = env
+                .get(OsStr::new("PYO3_CONFIG_FILE"))
+                .copied()
+                .flatten()
+                .unwrap_or_else(|| panic!("missing PyO3 config for {}", selected.target.name));
+            let config = fs::read_to_string(config).unwrap();
+            assert!(
+                config.contains("target_abi=CPython-gil_enabled-3.13"),
+                "{config}"
+            );
+            assert!(config.contains("lib_name=python313"), "{config}");
+            let mode = env.get(OsStr::new("PYO3_BUILD_EXTENSION_MODULE"));
+            if selected.target.name == "runner" {
+                assert_eq!(mode, Some(&None));
+            } else if selected.target.is_bin() {
+                assert_eq!(mode, Some(&Some(OsStr::new("1"))));
+            } else {
+                assert!(cmd.get_args().any(|arg| arg == "--lib"));
+                assert_eq!(mode, None);
+            }
+        }
     }
 
     #[test]
@@ -1457,15 +1904,8 @@ mod tests {
             ctx.project.target_dir = tmp.path().join("target");
             ctx.project.editable = editable;
             let mut cmd = std::process::Command::new("cargo");
-            super::pyo3_env::configure_pyo3_env(
-                &mut cmd,
-                &ctx,
-                Some(interp),
-                &bridge,
-                &target,
-                target.target_triple(),
-            )
-            .unwrap();
+            super::pyo3_env::configure_pyo3_env(&mut cmd, &ctx, Some(interp), &bridge, None)
+                .unwrap();
             let envs: HashMap<String, String> = cmd
                 .get_envs()
                 .filter_map(|(k, v)| {

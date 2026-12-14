@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use super::super::{GenerateCI, Platform, ResolvedCIConfig, ResolvedTarget};
+use super::super::{CiTargets, GenerateCI, Platform, ResolvedCIConfig, ResolvedTarget};
 use super::resolve::resolve_config;
 use super::yaml::Yaml;
 use crate::BridgeModel;
@@ -63,7 +63,7 @@ pub(crate) fn generate_github_from_cli(
     bridge_model: &BridgeModel,
     sdist: bool,
 ) -> Result<String> {
-    let resolved = resolve_config(cli, None, bridge_model)?;
+    let resolved = resolve_config(cli, None, CiTargets::legacy(bridge_model))?;
     generate_github(cli, &resolved, project_name, bridge_model, sdist, None)
 }
 

@@ -98,6 +98,7 @@ fn combined_abi3_and_abi3t_wheel_tags_and_extension_filenames() {
             let plan = orchestrator.plan_stable_abi_wheels(selected_abi);
             let make_audited = || {
                 [AuditedArtifact {
+                    is_bin: false,
                     artifact: BuildArtifact {
                         path: dummy_cdylib.clone(),
                         import_lib_path: None,
@@ -334,6 +335,7 @@ fn mixed_project_wheel_include_exclude_and_out_dir_files() {
         ctx.artifact.out = tmp.path().join("wheels").join(&crate_name);
 
         let mut audited = [AuditedArtifact {
+            is_bin: false,
             artifact: BuildArtifact {
                 path: dummy_cdylib.clone(),
                 import_lib_path: None,
@@ -539,27 +541,27 @@ fn extract_cdylib_and_bin_artifacts_error_on_empty_or_wrong_crate_type() {
         staging: CargoOutputState::NotStaged,
     };
 
-    let err = extract_cdylib_artifact(&[]).unwrap_err();
+    let err = extract_artifact(&[], false).unwrap_err();
     assert!(
         err.to_string()
             .contains("Cargo didn't build a cdylib. Did you miss crate-type = [\"cdylib\"]"),
         "unexpected error: {err:#}"
     );
     let only_bin = [HashMap::from([(CrateType::Bin, dummy.clone())])];
-    let err = extract_cdylib_artifact(&only_bin).unwrap_err();
+    let err = extract_artifact(&only_bin, false).unwrap_err();
     assert!(
         err.to_string()
             .contains("Cargo didn't build a cdylib. Did you miss crate-type = [\"cdylib\"]"),
         "unexpected error: {err:#}"
     );
 
-    let err = extract_bin_artifacts(Vec::new()).unwrap_err();
+    let err = extract_artifact(&[], true).unwrap_err();
     assert!(
         err.to_string().contains("Cargo didn't build a binary"),
         "unexpected error: {err:#}"
     );
     let only_cdylib = vec![HashMap::from([(CrateType::CDyLib, dummy)])];
-    let err = extract_bin_artifacts(only_cdylib).unwrap_err();
+    let err = extract_artifact(&only_cdylib, true).unwrap_err();
     assert!(
         err.to_string().contains("Cargo didn't build a binary"),
         "unexpected error: {err:#}"

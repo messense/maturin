@@ -4,8 +4,9 @@ use crate::auditwheel::MacOSRepairer;
 #[cfg(feature = "sbom")]
 use crate::auditwheel::get_sysroot_path;
 use crate::auditwheel::{
-    AuditResult, AuditedArtifact, ElfRepairer, PatchKind, WheelRepairer, WindowsRepairer,
-    log_grafted_libs, prepare_grafted_libs,
+    AuditResult, AuditedArtifact, ElfRepairer, PatchKind, PythonLinkage, RepairPaths,
+    WheelRepairer, WindowsRepairer, check_standalone_bin, log_grafted_libs,
+    places_windows_dlls_at_root, prepare_grafted_libs,
 };
 use crate::module_writer::WheelWriter;
 use crate::target::{AuditWheelMode, PlatformTag};
@@ -20,11 +21,23 @@ use std::path::{Path, PathBuf};
 use super::BuildOrchestrator;
 
 impl BuildOrchestrator<'_> {
+    fn python_linkage(&self, bridge: &BridgeModel) -> PythonLinkage {
+        let project = &self.context.project;
+        if matches!(bridge, BridgeModel::Bin(None)) && project.has_target_bindings() {
+            PythonLinkage::StandaloneBin
+        } else if bridge.is_bin() {
+            PythonLinkage::Allowed
+        } else {
+            PythonLinkage::Library
+        }
+    }
+
     /// Create the appropriate platform-specific wheel repairer.
     fn make_repairer(
         &self,
         platform_tag: &[PlatformTag],
         python_interpreter: Option<&PythonInterpreter>,
+        bridge: &BridgeModel,
     ) -> Option<Box<dyn WheelRepairer>> {
         let project = &self.context.project;
         if project.target.is_linux() {
@@ -41,9 +54,7 @@ impl BuildOrchestrator<'_> {
                 .collect();
             others.sort();
 
-            let allow_linking_libpython = project.bridge().is_bin();
-
-            let effective_tag = if project.bridge().is_bin() && !musllinux.is_empty() {
+            let effective_tag = if bridge.is_bin() && !musllinux.is_empty() {
                 Some(musllinux[0])
             } else {
                 others.first().or_else(|| musllinux.first()).copied()
@@ -53,13 +64,14 @@ impl BuildOrchestrator<'_> {
                 platform_tag: effective_tag,
                 target: project.target.clone(),
                 manifest_path: project.manifest_path.clone(),
-                allow_linking_libpython,
+                python_linkage: self.python_linkage(bridge),
             }))
         } else if project.target.is_macos() {
             #[cfg(feature = "auditwheel")]
             {
                 Some(Box::new(MacOSRepairer {
                     target: project.target.clone(),
+                    python_linkage: self.python_linkage(bridge),
                 }))
             }
             #[cfg(not(feature = "auditwheel"))]
@@ -67,10 +79,12 @@ impl BuildOrchestrator<'_> {
                 None
             }
         } else if project.target.is_windows() {
-            let is_pypy = python_interpreter
-                .map(|p| p.interpreter_kind.is_pypy())
-                .unwrap_or(false);
-            Some(Box::new(WindowsRepairer { is_pypy }))
+            let is_pypy = !matches!(bridge, BridgeModel::Bin(None))
+                && python_interpreter.is_some_and(|p| p.interpreter_kind.is_pypy());
+            Some(Box::new(WindowsRepairer {
+                is_pypy,
+                python_linkage: self.python_linkage(bridge),
+            }))
         } else {
             None
         }
@@ -81,13 +95,19 @@ impl BuildOrchestrator<'_> {
         artifact: &BuildArtifact,
         platform_tag: &[PlatformTag],
         python_interpreter: Option<&PythonInterpreter>,
+        bridge: &BridgeModel,
     ) -> Result<AuditResult> {
+        let project = &self.context.project;
+        if self.python_linkage(bridge) == PythonLinkage::StandaloneBin && !project.target.is_wasi()
+        {
+            check_standalone_bin(&artifact.path)?;
+        }
         if matches!(self.context.platform.auditwheel, AuditWheelMode::Skip) {
             return Ok(AuditResult::empty());
         }
 
         if should_skip_auditwheel_for_non_portable_interpreter(
-            &self.context.project.target,
+            &project.target,
             platform_tag,
             python_interpreter,
         ) {
@@ -98,7 +118,7 @@ impl BuildOrchestrator<'_> {
             return Ok(AuditResult::empty());
         }
 
-        let repairer = match self.make_repairer(platform_tag, python_interpreter) {
+        let repairer = match self.make_repairer(platform_tag, python_interpreter, bridge) {
             Some(r) => r,
             None => return Ok(AuditResult::empty()),
         };
@@ -122,7 +142,6 @@ impl BuildOrchestrator<'_> {
         &self,
         writer: &mut VirtualWriter<WheelWriter>,
         audited: &mut [AuditedArtifact],
-        use_shim: bool,
         python_interpreter: Option<&PythonInterpreter>,
     ) -> Result<()> {
         let project = &self.context.project;
@@ -130,7 +149,9 @@ impl BuildOrchestrator<'_> {
         let active_interpreter =
             python_interpreter.or_else(|| self.context.python.interpreter.first());
         if project.editable {
-            if let Some(repairer) = self.make_repairer(&platform.platform_tag, active_interpreter) {
+            if let Some(repairer) =
+                self.make_repairer(&platform.platform_tag, active_interpreter, project.bridge())
+            {
                 let kind = PatchKind::Editable;
                 let will_patch = repairer.patch_required(audited, &kind);
                 copy_back_cargo_outputs(audited, &will_patch)?;
@@ -174,21 +195,13 @@ impl BuildOrchestrator<'_> {
                      Re-run with `--auditwheel=repair` to copy them."
                 );
             }
-            _ => {}
+            AuditWheelMode::Skip => return Ok(()),
+            AuditWheelMode::Repair => {}
         }
 
         let repairer = self
-            .make_repairer(&platform.platform_tag, active_interpreter)
+            .make_repairer(&platform.platform_tag, active_interpreter, project.bridge())
             .context("No wheel repairer available for this platform")?;
-
-        // For bin bindings with external deps (shim mode), the real binary
-        // lives in {dist_name}.scripts/ in platlib rather than .data/scripts/.
-        // This gives us a predictable relative path to the bundled libs directory.
-        let artifact_dir = if use_shim {
-            project.metadata24.get_scripts_platlib_dir()
-        } else {
-            project.artifact_dir()
-        };
 
         // Put external libs in `${distribution_name}.libs` (or `.dylibs` on macOS).
         // See https://github.com/pypa/auditwheel/issues/89.
@@ -199,14 +212,11 @@ impl BuildOrchestrator<'_> {
         // each filename with the distribution name so two packages bundling the
         // same DLL never collide on uninstall.
         let dist_name = project.metadata24.get_distribution_escaped();
-        let place_windows_dlls_at_root = places_windows_dlls_at_root(
-            &project.target,
-            project.bridge(),
-            use_shim,
-            &project.project_layout.placement,
+        let (libs_dir, dll_name_prefix) = repair_libs_target(
+            repairer.as_ref(),
+            &dist_name,
+            places_windows_dlls_at_root(project),
         );
-        let (libs_dir, dll_name_prefix) =
-            repair_libs_target(repairer.as_ref(), &dist_name, place_windows_dlls_at_root);
 
         // Merge arch_requirements from all audited artifacts (universal2 only).
         // Each artifact may have analyzed different architecture slices.
@@ -236,10 +246,14 @@ impl BuildOrchestrator<'_> {
         // output path before any bytes are touched, then transition its
         // staging state to `Patched` so finalize doesn't try to overwrite
         // with the patched bytes — see #2969.
+        let extension_dir = project.artifact_dir();
         let kind = PatchKind::Repair {
             grafted: &grafted,
-            libs_dir: &libs_dir,
-            artifact_dir: &artifact_dir,
+            paths: RepairPaths {
+                libs_dir: &libs_dir,
+                extension_dir: &extension_dir,
+                scripts_dir: &project.metadata24.get_scripts_platlib_dir(),
+            },
         };
         let will_patch = repairer.patch_required(audited, &kind);
         copy_back_cargo_outputs(audited, &will_patch)?;
@@ -254,14 +268,16 @@ impl BuildOrchestrator<'_> {
 
         // Apply __init__.py patch for runtime DLL discovery (Windows only).
         // The patch registers the .libs/ directory via os.add_dll_directory().
-        // Skip when no libraries were actually grafted (nothing to discover),
-        // for bin bridge wheels (no package __init__.py to patch), and
-        // root-level artifacts.
-        let depth = artifact_dir.components().count();
-        if !grafted.is_empty() && depth > 0 && !project.bridge().is_bin() {
+        // A binary's shim handles its DLLs independently of the extension.
+        let depth = extension_dir.components().count();
+        if depth > 0
+            && audited
+                .iter()
+                .any(|aa| !aa.is_bin && !aa.external_libs.is_empty())
+        {
             let libs_dir_name = libs_dir.to_string_lossy().into_owned();
             if let Some(patch) = repairer.init_py_patch(&libs_dir_name, depth) {
-                let init_py_path = artifact_dir.join("__init__.py");
+                let init_py_path = extension_dir.join("__init__.py");
                 writer.prepend_to(init_py_path, patch.into_bytes())?;
             }
         }
@@ -588,22 +604,6 @@ fn reflink_with_permissions(from: &Path, to: &Path) -> std::io::Result<()> {
     reflink_copy::reflink(from, to)
 }
 
-/// Whether grafted Windows DLLs must be placed directly at the wheel root
-/// (alongside a top-level `.pyd`) because there is no package `__init__.py`
-/// to patch with `os.add_dll_directory()`.
-fn places_windows_dlls_at_root(
-    target: &Target,
-    bridge: &BridgeModel,
-    use_shim: bool,
-    placement: &crate::ExtensionPlacement,
-) -> bool {
-    target.is_windows()
-        && !use_shim
-        && !bridge.is_bin()
-        && !matches!(bridge, BridgeModel::Cffi | BridgeModel::UniFfi)
-        && placement.is_top_level()
-}
-
 /// Determine the wheel directory and optional filename prefix for grafted
 /// shared libraries.
 ///
@@ -852,7 +852,7 @@ mod auditwheel_cross_tests {
         );
         ctx.project.metadata24 = metadata;
         let repairer = BuildOrchestrator::new(&ctx)
-            .make_repairer(&[PlatformTag::manylinux2014()], None)
+            .make_repairer(&[PlatformTag::manylinux2014()], None, ctx.project.bridge())
             .unwrap();
         assert_eq!(
             repairer.libs_dir(&dist_name),
@@ -906,6 +906,7 @@ mod tests {
         fs::hard_link(&staged_output, &cargo_output).unwrap();
 
         let mut audited = [AuditedArtifact {
+            is_bin: false,
             artifact: BuildArtifact {
                 path: staged_output.clone(),
                 import_lib_path: None,
@@ -931,7 +932,7 @@ mod tests {
         ));
     }
 
-    fn assert_deps_twin_restored(file_name: &str, deps_name: &str) {
+    fn assert_deps_twin_restored(file_name: &str, deps_name: &str, is_bin: bool) {
         let temp_dir = tempfile::tempdir().unwrap();
         let profile_dir = temp_dir.path().join("target/release");
         let deps_dir = profile_dir.join("deps");
@@ -948,6 +949,7 @@ mod tests {
         assert!(same_file::is_same_file(&staged_output, &deps_output).unwrap());
 
         let mut audited = [AuditedArtifact {
+            is_bin,
             artifact: BuildArtifact {
                 path: staged_output.clone(),
                 import_lib_path: None,
@@ -977,73 +979,72 @@ mod tests {
 
     #[test]
     fn copy_back_cargo_outputs_restores_hardlinked_deps_twin() {
-        assert_deps_twin_restored("libdemo.so", "libdemo.so");
+        assert_deps_twin_restored("libdemo.so", "libdemo.so", false);
     }
 
     #[test]
     fn copy_back_cargo_outputs_restores_hashed_deps_twin_for_binaries() {
-        assert_deps_twin_restored("mybin", "mybin-63f52015c8769f71");
+        assert_deps_twin_restored("mybin", "mybin-63f52015c8769f71", true);
     }
 
     #[test]
     fn windows_root_level_extension_places_dist_prefixed_dlls_at_wheel_root() {
         let win = Target::from_resolved_target_triple("x86_64-pc-windows-msvc").unwrap();
         let linux = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
-        let pyo3 = BridgeModel::PyO3(crate::bridge::PyO3 {
-            crate_name: crate::bridge::PyO3Crate::PyO3,
-            version: semver::Version::new(0, 30, 0),
-            stable_abi: None,
-            metadata: None,
-        });
-        let bin = BridgeModel::Bin(None);
-        let cffi = BridgeModel::Cffi;
-        let uniffi = BridgeModel::UniFfi;
-        let top_level = crate::ExtensionPlacement::TopLevel;
-        let in_pkg = crate::ExtensionPlacement::InPackage(PathBuf::from("my_pkg"));
-        let wrapped = crate::ExtensionPlacement::Wrapped;
-        let win_repairer = WindowsRepairer { is_pypy: false };
+        let mut project = crate::build_orchestrator::tests::synthetic_pyo3_context(
+            Path::new("."),
+            win,
+            None,
+            Vec::new(),
+        )
+        .project;
+        let win_repairer = WindowsRepairer {
+            is_pypy: false,
+            python_linkage: PythonLinkage::Library,
+        };
         let elf_repairer = ElfRepairer {
             platform_tag: None,
             target: linux.clone(),
             manifest_path: PathBuf::from("Cargo.toml"),
-            allow_linking_libpython: false,
+            python_linkage: PythonLinkage::Library,
         };
 
-        // Only top-level non-bin, non-CFFI/UniFFI Windows extensions place DLLs at wheel root.
-        assert!(places_windows_dlls_at_root(&win, &pyo3, false, &top_level));
-        assert!(!places_windows_dlls_at_root(&win, &pyo3, false, &in_pkg));
-        assert!(!places_windows_dlls_at_root(&win, &pyo3, false, &wrapped));
-        assert!(!places_windows_dlls_at_root(&win, &bin, false, &top_level));
-        assert!(!places_windows_dlls_at_root(&win, &bin, true, &top_level));
-        assert!(!places_windows_dlls_at_root(&win, &cffi, false, &top_level));
-        assert!(!places_windows_dlls_at_root(
-            &win, &uniffi, false, &top_level
-        ));
-        assert!(!places_windows_dlls_at_root(
-            &linux, &pyo3, false, &top_level
-        ));
-
+        assert!(!places_windows_dlls_at_root(&project)); // Wrapped
+        project.project_layout.placement = crate::ExtensionPlacement::TopLevel;
         assert_eq!(
             repair_libs_target(
                 &win_repairer,
                 "my_pkg",
-                places_windows_dlls_at_root(&win, &pyo3, false, &top_level)
+                places_windows_dlls_at_root(&project)
             ),
             (PathBuf::new(), Some("my_pkg"))
         );
+        project.project_layout.placement =
+            crate::ExtensionPlacement::InPackage(PathBuf::from("my_pkg"));
         assert_eq!(
             repair_libs_target(
                 &win_repairer,
                 "my_pkg",
-                places_windows_dlls_at_root(&win, &pyo3, false, &in_pkg)
+                places_windows_dlls_at_root(&project)
             ),
             (PathBuf::from("my_pkg.libs"), None)
         );
+        project.project_layout.placement = crate::ExtensionPlacement::TopLevel;
+        for bridge in [
+            BridgeModel::Bin(None),
+            BridgeModel::Cffi,
+            BridgeModel::UniFfi,
+        ] {
+            let mut other = project.clone();
+            other.bridge = bridge;
+            assert!(!places_windows_dlls_at_root(&other));
+        }
+        project.target = linux;
         assert_eq!(
             repair_libs_target(
                 &elf_repairer,
                 "my_pkg",
-                places_windows_dlls_at_root(&linux, &pyo3, false, &top_level)
+                places_windows_dlls_at_root(&project)
             ),
             (PathBuf::from("my_pkg.libs"), None)
         );

@@ -2,10 +2,13 @@ mod detection;
 
 #[cfg(any(test, feature = "scaffolding"))]
 pub use detection::find_bridge;
+#[cfg(test)]
+pub(crate) use detection::tests::synthetic_metadata;
 pub use detection::{
     CrateDependencies, find_bridge_with_deps, has_windows_import_lib_support,
     upgrade_bridge_stable_abi,
 };
+pub(crate) use detection::{find_pyo3_bindings, find_target_bridge, scoped_dependency_features};
 
 use std::collections::BTreeSet;
 use std::fmt;

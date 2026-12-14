@@ -7,7 +7,7 @@ use crate::binding_generator::{
     UniFfiBindingGenerator, generate_binding,
 };
 use crate::compile::{
-    compile_with_pgo, missing_cdylib_error, missing_cdylib_message, warn_missing_py_init,
+    compile_with_pgo, merge_out_dirs, missing_cdylib_error, warn_missing_py_init,
 };
 use crate::module_writer::{WheelWriter, add_data, write_pth};
 use crate::pgo::{PgoContext, PgoPhase};
@@ -17,8 +17,8 @@ use crate::target::{AuditWheelMode, PlatformTag, WheelTag, validate_wheel_filena
 use crate::ui;
 use crate::util::zip_mtime;
 use crate::{
-    BridgeModel, BuildArtifact, BuildContext, BuiltArtifactTag, BuiltWheel, Metadata24,
-    PythonInterpreter, StableAbi, VirtualWriter, pyproject_toml::Format,
+    BridgeModel, BuildArtifact, BuildContext, BuiltArtifactTag, BuiltWheel, CompileTarget,
+    Metadata24, PythonInterpreter, StableAbi, VirtualWriter, pyproject_toml::Format,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use cargo_metadata::CrateType;
@@ -39,6 +39,12 @@ use tracing::instrument;
 pub struct BuildOrchestrator<'a> {
     context: &'a BuildContext,
     pgo_phase: Option<PgoPhase>,
+}
+
+struct WheelInputs {
+    audited: Vec<AuditedArtifact>,
+    platform_tags: Vec<PlatformTag>,
+    out_dirs: HashMap<String, PathBuf>,
 }
 
 impl<'a> BuildOrchestrator<'a> {
@@ -81,24 +87,52 @@ impl<'a> BuildOrchestrator<'a> {
     fn build_single_wheel<F>(
         &self,
         instrumentation_python: Option<&PythonInterpreter>,
+        shared_sbom: &Option<SbomData>,
         build: F,
     ) -> Result<BuiltWheel>
     where
-        F: for<'ctx> Fn(&BuildOrchestrator<'ctx>) -> Result<BuiltWheel>,
+        F: for<'ctx> Fn(&BuildOrchestrator<'ctx>, &Option<SbomData>) -> Result<BuiltWheel>,
     {
-        let Some(pgo_command) = self.context.artifact.pgo_command.clone() else {
-            return build(self);
+        // Build-script package IDs and the SBOM must use the same dependency
+        // graph as cargo rustc, including optional dependencies for this wheel.
+        let mut scoped;
+        let wheel;
+        let sbom;
+        let (orchestrator, sbom) = if self.has_conditional_targets() {
+            scoped = self.context.clone();
+            let options = scoped.cargo_options_for(instrumentation_python);
+            scoped.project.cargo_metadata =
+                crate::project_layout::ProjectResolver::resolve_cargo_metadata(
+                    &scoped.project.manifest_path,
+                    &options,
+                )?
+                .into();
+            scoped.project.cargo_options = options;
+            scoped.project.conditional_features.clear();
+            sbom = SbomData::generate(&scoped)?;
+            wheel = BuildOrchestrator::new(&scoped);
+            (&wheel, &sbom)
+        } else {
+            (self, shared_sbom)
+        };
+        let Some(pgo_command) = orchestrator.context.artifact.pgo_command.clone() else {
+            return build(orchestrator, sbom);
         };
         let instrumentation_python = instrumentation_python.context(
             "PGO builds require a Python interpreter. Please specify one with `--interpreter`.",
         )?;
 
-        self.run_pgo_cycle(
+        orchestrator.run_pgo_cycle(
             pgo_command,
             instrumentation_python,
-            |instrumented| Ok(build(instrumented)?.path),
-            |optimized| build(optimized),
+            |instrumented| Ok(build(instrumented, sbom)?.path),
+            |optimized| build(optimized, sbom),
         )
+    }
+
+    fn has_conditional_targets(&self) -> bool {
+        let project = &self.context.project;
+        !project.conditional_features.is_empty() && project.has_target_bindings()
     }
 
     /// Runs the shared PGO cycle: instrumented build, instrumentation, then optimized build.
@@ -153,33 +187,37 @@ impl<'a> BuildOrchestrator<'a> {
     /// Standard wheel build pipeline (no PGO).
     #[instrument(skip_all)]
     pub(crate) fn build_wheels_inner(&self) -> Result<Vec<BuiltWheel>> {
-        // Generate SBOM data once for all wheels (the Rust dependency graph
-        // is the same regardless of the target Python interpreter).
-        let sbom_data = SbomData::generate(self.context)?;
+        let sbom_data = if self.has_conditional_targets() {
+            None
+        } else {
+            SbomData::generate(self.context)?
+        };
 
         let interpreters: Vec<_> = self.context.python.interpreter.iter().collect();
-        let wheels =
-            match self.context.project.bridge() {
-                BridgeModel::Bin(None) => vec![
-                    self.build_single_wheel(interpreters.first().copied(), |orchestrator| {
-                        orchestrator.build_bin_wheel(None, &sbom_data)
-                    })?,
-                ],
-                BridgeModel::Bin(Some(..)) => self.build_bin_wheels(&interpreters, &sbom_data)?,
-                BridgeModel::PyO3(crate::PyO3 { stable_abi, .. }) => match stable_abi {
-                    Some(stable_abi) => self.build_stable_abi_wheels(stable_abi, &sbom_data)?,
-                    None => self.build_pyo3_wheels(&interpreters, &sbom_data)?,
-                },
-                BridgeModel::Cffi => vec![self.build_single_wheel(
-                    self.context.python.interpreter.first(),
-                    |orchestrator| orchestrator.build_cffi_wheel(&sbom_data),
-                )?],
-                BridgeModel::UniFfi => vec![
-                    self.build_single_wheel(interpreters.first().copied(), |orchestrator| {
-                        orchestrator.build_uniffi_wheel(&sbom_data)
-                    })?,
-                ],
-            };
+        let wheels = match self.context.project.wheel_bridge() {
+            BridgeModel::Bin(None) => vec![self.build_single_wheel(
+                interpreters.first().copied(),
+                &sbom_data,
+                |orchestrator, sbom| orchestrator.build_bin_wheel(None, sbom),
+            )?],
+            BridgeModel::Bin(Some(..)) => {
+                self.build_interpreter_wheels(&interpreters, &sbom_data)?
+            }
+            BridgeModel::PyO3(crate::PyO3 { stable_abi, .. }) => match stable_abi {
+                Some(stable_abi) => self.build_stable_abi_wheels(stable_abi, &sbom_data)?,
+                None => self.build_interpreter_wheels(&interpreters, &sbom_data)?,
+            },
+            BridgeModel::Cffi => vec![self.build_single_wheel(
+                self.context.python.interpreter.first(),
+                &sbom_data,
+                |orchestrator, sbom| orchestrator.build_cffi_wheel(None, sbom),
+            )?],
+            BridgeModel::UniFfi => vec![self.build_single_wheel(
+                interpreters.first().copied(),
+                &sbom_data,
+                |orchestrator, sbom| orchestrator.build_uniffi_wheel(None, sbom),
+            )?],
+        };
 
         self.validate_wheels_for_pypi(&wheels)?;
 
@@ -267,7 +305,7 @@ impl<'a> BuildOrchestrator<'a> {
 
     /// Return the tags of the wheel that this build context builds.
     pub fn tags_from_bridge(&self) -> Result<Vec<WheelTag>> {
-        let bridge = self.context.project.bridge();
+        let bridge = self.context.project.wheel_bridge();
         let platform_tags: &[PlatformTag] = if self.context.platform.platform_tag.is_empty() {
             &[PlatformTag::Linux]
         } else {
@@ -281,9 +319,9 @@ impl<'a> BuildOrchestrator<'a> {
                     .interpreter
                     .first()
                     .context("no python interpreter resolved for tag computation")?;
-                let platform = self.platform_tag_for(Some(interp), platform_tags)?;
                 match bindings.stable_abi {
                     Some(stable_abi) => {
+                        let platform = self.platform_tag_for(Some(interp), platform_tags)?;
                         let plan = self.plan_stable_abi_wheels(stable_abi);
                         let abi_tag = stable_abi.kind.wheel_tag();
                         let stable_abi_tag = plan.stable_abi.map(|(_, major, minor)| {
@@ -309,9 +347,13 @@ impl<'a> BuildOrchestrator<'a> {
                         }
                         tags
                     }
-                    None => {
-                        vec![self.context.project.get_wheel_tag(interp, platform_tags)?]
-                    }
+                    None => self
+                        .context
+                        .python
+                        .interpreter
+                        .iter()
+                        .map(|python| self.context.project.get_wheel_tag(python, platform_tags))
+                        .collect::<Result<Vec<_>>>()?,
                 }
             }
             BridgeModel::Bin(None) | BridgeModel::Cffi | BridgeModel::UniFfi => {
@@ -466,15 +508,19 @@ impl<'a> BuildOrchestrator<'a> {
         let mut built_wheels = Vec::new();
         if let Some((stable_abi_interps, major, minor)) = plan.stable_abi {
             let first = stable_abi_interps[0];
-            built_wheels.push(self.build_single_wheel(Some(first), |orchestrator| {
-                orchestrator.build_pyo3_wheel_stable_abi(
-                    &stable_abi_interps,
-                    *stable_abi,
-                    major,
-                    minor,
-                    sbom_data,
-                )
-            })?);
+            built_wheels.push(self.build_single_wheel(
+                Some(first),
+                sbom_data,
+                |orchestrator, sbom_data| {
+                    orchestrator.build_pyo3_wheel_stable_abi(
+                        &stable_abi_interps,
+                        *stable_abi,
+                        major,
+                        minor,
+                        sbom_data,
+                    )
+                },
+            )?);
         }
         let version_specific_abi_interps = plan.version_specific;
         if !version_specific_abi_interps.is_empty() {
@@ -487,7 +533,8 @@ impl<'a> BuildOrchestrator<'a> {
                 stable_abi.kind,
                 interp_names.iter().join(", ")
             );
-            built_wheels.extend(self.build_pyo3_wheels(&version_specific_abi_interps, sbom_data)?);
+            built_wheels
+                .extend(self.build_interpreter_wheels(&version_specific_abi_interps, sbom_data)?);
         }
         Ok(built_wheels)
     }
@@ -501,14 +548,13 @@ impl<'a> BuildOrchestrator<'a> {
         tag: &WheelTag,
         metadata24: &Metadata24,
         audited: &mut [AuditedArtifact],
-        use_external_lib_shim: bool,
         python_interpreter: Option<&PythonInterpreter>,
         make_generator: F,
         sbom_data: &Option<SbomData>,
         out_dirs: &HashMap<String, PathBuf>,
     ) -> Result<PathBuf>
     where
-        F: FnOnce(Rc<tempfile::TempDir>) -> Result<G>,
+        F: FnOnce(Rc<tempfile::TempDir>) -> Result<Option<G>>,
         G: BindingGenerator,
     {
         let file_options = self
@@ -527,17 +573,18 @@ impl<'a> BuildOrchestrator<'a> {
             file_options,
         )?;
         let mut writer = VirtualWriter::new(writer, self.excludes(Format::Wheel)?);
-        self.add_external_libs(
-            &mut writer,
-            audited,
-            use_external_lib_shim,
-            python_interpreter,
-        )?;
+        self.add_external_libs(&mut writer, audited, python_interpreter)?;
 
         let temp_dir = writer.temp_dir()?;
         let mut generator = make_generator(temp_dir)?;
-        generate_binding(&mut writer, &mut generator, self.context, audited, out_dirs)
-            .context("Failed to add the files to the wheel")?;
+        generate_binding(
+            &mut writer,
+            generator.as_mut(),
+            self.context,
+            audited,
+            out_dirs,
+        )
+        .context("Failed to add the files to the wheel")?;
 
         self.add_pth(&mut writer)?;
         add_data(
@@ -582,9 +629,8 @@ impl<'a> BuildOrchestrator<'a> {
             tag,
             &self.context.project.metadata24,
             audited,
-            false,
             python_interpreter,
-            make_generator,
+            |temp_dir| make_generator(temp_dir).map(Some),
             sbom_data,
             out_dirs,
         )
@@ -637,22 +683,16 @@ impl<'a> BuildOrchestrator<'a> {
         sbom_data: &Option<SbomData>,
     ) -> Result<BuiltWheel> {
         let python_interpreter = interpreters.first().copied();
-        let (audited_artifact, policy, out_dirs) = self.compile_and_audit(
-            python_interpreter,
-            Some(&self.context.project.project_layout.extension_name),
-        )?;
-        let platform_tags = self.resolve_platform_tags(policy.as_ref());
-
-        let mut audited = [audited_artifact];
+        let mut inputs = self.compile_and_audit(python_interpreter)?;
         let (wheel_path, tag) = self.write_pyo3_wheel_stable_abi(
             stable_abi,
             python_interpreter,
             major,
             min_minor,
-            &mut audited,
-            &platform_tags,
+            &mut inputs.audited,
+            &inputs.platform_tags,
             sbom_data,
-            &out_dirs,
+            &inputs.out_dirs,
         )?;
 
         ui::status!(
@@ -687,10 +727,30 @@ impl<'a> BuildOrchestrator<'a> {
             audited,
             Some(python_interpreter),
             |temp_dir| {
-                Ok(Pyo3BindingGenerator::new_version_specific(
-                    python_interpreter,
-                    temp_dir,
-                ))
+                // An embedding binary can narrow the wheel tag without changing
+                // the extension's own stable ABI and filename.
+                if let Some(abi) = self
+                    .context
+                    .project
+                    .bridge()
+                    .stable_abi_for_interpreter(python_interpreter)
+                {
+                    let version = abi.version.min_version().unwrap_or((
+                        python_interpreter.major as u8,
+                        python_interpreter.minor as u8,
+                    ));
+                    Ok(Pyo3BindingGenerator::new_stable_abi(
+                        abi.kind,
+                        version,
+                        Some(python_interpreter),
+                        temp_dir,
+                    ))
+                } else {
+                    Ok(Pyo3BindingGenerator::new_version_specific(
+                        python_interpreter,
+                        temp_dir,
+                    ))
+                }
             },
             sbom_data,
             out_dirs,
@@ -705,18 +765,13 @@ impl<'a> BuildOrchestrator<'a> {
         python_interpreter: &PythonInterpreter,
         sbom_data: &Option<SbomData>,
     ) -> Result<BuiltWheel> {
-        let (audited_artifact, policy, out_dirs) = self.compile_and_audit(
-            Some(python_interpreter),
-            Some(&self.context.project.project_layout.extension_name),
-        )?;
-        let platform_tags = self.resolve_platform_tags(policy.as_ref());
-        let mut audited = [audited_artifact];
+        let mut inputs = self.compile_and_audit(Some(python_interpreter))?;
         let (wheel_path, tag) = self.write_pyo3_wheel(
             python_interpreter,
-            &mut audited,
-            &platform_tags,
+            &mut inputs.audited,
+            &inputs.platform_tags,
             sbom_data,
-            &out_dirs,
+            &inputs.out_dirs,
         )?;
         Ok(BuiltWheel {
             path: wheel_path,
@@ -724,18 +779,33 @@ impl<'a> BuildOrchestrator<'a> {
         })
     }
 
-    /// Builds wheels for a pyo3 extension for all given python versions.
+    /// Build one wheel per interpreter, using the project's extension layout.
     #[instrument(skip_all)]
-    pub(crate) fn build_pyo3_wheels(
+    fn build_interpreter_wheels(
         &self,
         interpreters: &[&PythonInterpreter],
         sbom_data: &Option<SbomData>,
     ) -> Result<Vec<BuiltWheel>> {
         let mut wheels = Vec::new();
         for &python_interpreter in interpreters {
-            let wheel = self.build_single_wheel(Some(python_interpreter), |orchestrator| {
-                orchestrator.build_single_pyo3_wheel(python_interpreter, sbom_data)
-            })?;
+            let wheel = self.build_single_wheel(
+                Some(python_interpreter),
+                sbom_data,
+                |orchestrator, sbom_data| match self.context.project.bridge() {
+                    BridgeModel::PyO3(_) => {
+                        orchestrator.build_single_pyo3_wheel(python_interpreter, sbom_data)
+                    }
+                    BridgeModel::Cffi => {
+                        orchestrator.build_cffi_wheel(Some(python_interpreter), sbom_data)
+                    }
+                    BridgeModel::UniFfi => {
+                        orchestrator.build_uniffi_wheel(Some(python_interpreter), sbom_data)
+                    }
+                    BridgeModel::Bin(_) => {
+                        orchestrator.build_bin_wheel(Some(python_interpreter), sbom_data)
+                    }
+                },
+            )?;
             ui::status!(
                 "📦 Built wheel for {} {}.{}{} to {}",
                 python_interpreter.interpreter_kind,
@@ -750,86 +820,137 @@ impl<'a> BuildOrchestrator<'a> {
         Ok(wheels)
     }
 
-    /// Runs cargo build, extracts the cdylib from the output and returns the path to it
+    /// Stage the requested output before another Cargo invocation can rebuild it
+    /// with different linker settings (e.g. a binary depending on an rlib).
     #[instrument(skip_all)]
-    pub(crate) fn compile_cdylib(
+    fn compile_artifact(
         &self,
         python_interpreter: Option<&PythonInterpreter>,
-        extension_name: Option<&str>,
+        selected: &CompileTarget,
     ) -> Result<(BuildArtifact, HashMap<String, PathBuf>)> {
+        let is_bin = selected.target.is_bin();
         let result = compile_with_pgo(
             self.context,
             python_interpreter,
-            &self.context.project.compile_targets,
+            std::slice::from_ref(selected),
             self.pgo_phase.as_ref(),
         )
-        .context("Failed to build a native library through cargo")?;
-        let mut artifact = extract_cdylib_artifact(&result.artifacts)?;
+        .context(if is_bin {
+            "Failed to build a binary through cargo"
+        } else {
+            "Failed to build a native library through cargo"
+        })?;
+        let mut artifact = extract_artifact(&result.artifacts, is_bin)?;
 
         self.stage_artifact(&mut artifact)?;
 
-        if let Some(extension_name) = extension_name {
-            let _ = warn_missing_py_init(&artifact.path, extension_name);
+        if !is_bin && self.context.project.bridge.is_pyo3() {
+            let _ = warn_missing_py_init(
+                &artifact.path,
+                &self.context.project.project_layout.extension_name,
+            );
         }
         Ok((artifact, result.out_dirs))
     }
 
-    /// Compiles the cdylib, runs auditwheel, and bundles the audited artifact,
-    /// selected policy, and OUT_DIR map for wheel writing.
+    /// Audit every output and choose the least portable policy required by any of them.
     fn compile_and_audit(
         &self,
         python_interpreter: Option<&PythonInterpreter>,
-        extension_name: Option<&str>,
-    ) -> Result<(AuditedArtifact, Option<Policy>, HashMap<String, PathBuf>)> {
-        let (artifact, out_dirs) = self.compile_cdylib(python_interpreter, extension_name)?;
-        let audit_result = self.auditwheel(
-            &artifact,
-            &self.context.platform.platform_tag,
-            python_interpreter,
-        )?;
-        Ok((
-            AuditedArtifact {
+    ) -> Result<WheelInputs> {
+        let mut audited = Vec::new();
+        let mut policies = Vec::new();
+        let mut out_dirs = HashMap::new();
+        for selected in &self.context.project.compile_targets {
+            let (artifact, dirs) = self.compile_artifact(python_interpreter, selected)?;
+            merge_out_dirs(&mut out_dirs, &selected.target, dirs);
+            let audit_result = self.auditwheel(
+                &artifact,
+                &self.context.platform.platform_tag,
+                python_interpreter,
+                &selected.bridge,
+            )?;
+            policies.extend(audit_result.policy);
+            audited.push(AuditedArtifact {
+                is_bin: selected.target.is_bin(),
                 artifact,
                 external_libs: audit_result.external_libs,
                 arch_requirements: audit_result.arch_requirements,
-            },
-            audit_result.policy,
+            });
+        }
+        let policy = policies.iter().min_by_key(|p| p.priority);
+        Ok(WheelInputs {
+            audited,
+            platform_tags: self.resolve_platform_tags(policy),
             out_dirs,
-        ))
+        })
     }
 
     /// Compiles a cdylib and builds a wheel for it.
     fn build_cdylib_wheel<F, G>(
         &self,
+        runtime: Option<&PythonInterpreter>,
         make_generator: F,
         sbom_data: &Option<SbomData>,
-    ) -> Result<(PathBuf, HashMap<String, PathBuf>)>
+    ) -> Result<BuiltWheel>
     where
         F: FnOnce(Rc<tempfile::TempDir>) -> Result<G>,
         G: BindingGenerator,
     {
-        let (audited_artifact, policy, out_dirs) = self.compile_and_audit(None, None)?;
-        let platform_tags = self.resolve_platform_tags(policy.as_ref());
-        let tag = self.get_universal_tag(&platform_tags)?;
-        let mut audited = [audited_artifact];
+        let mut inputs = self.compile_and_audit(runtime)?;
+        let tag = match runtime {
+            Some(interp) => self
+                .context
+                .project
+                .get_wheel_tag(interp, &inputs.platform_tags)?,
+            None => self.get_universal_tag(&inputs.platform_tags)?,
+        };
         let wheel_path = self.write_wheel(
             &tag,
-            &mut audited,
-            None,
+            &mut inputs.audited,
+            runtime,
             make_generator,
             sbom_data,
-            &out_dirs,
+            &inputs.out_dirs,
         )?;
-        Ok((wheel_path, out_dirs))
+        let tag = if runtime.is_some() {
+            BuiltArtifactTag::interpreter(tag.python().clone())
+        } else {
+            ui::status!("📦 Built wheel to {}", wheel_path.display());
+            BuiltArtifactTag::Universal
+        };
+        Ok(BuiltWheel {
+            path: wheel_path,
+            tag,
+        })
     }
 
     /// Builds a wheel with cffi bindings
     #[instrument(skip_all)]
-    fn build_cffi_wheel(&self, sbom_data: &Option<SbomData>) -> Result<BuiltWheel> {
-        let interpreter = self.context.python.interpreter.first().ok_or_else(|| {
-            anyhow!("A python interpreter is required for cffi builds but one was not provided")
-        })?;
-        let (wheel_path, _) = self.build_cdylib_wheel(
+    fn build_cffi_wheel(
+        &self,
+        runtime: Option<&PythonInterpreter>,
+        sbom_data: &Option<SbomData>,
+    ) -> Result<BuiltWheel> {
+        // CFFI runs on the build host, even if an embedding binary targets another interpreter.
+        let host;
+        let selected = runtime.or_else(|| self.context.python.interpreter.first());
+        let interpreter = if selected.is_some_and(|interp| interp.executable().is_none()) {
+            let target = &self.context.project.target;
+            let executable = self
+                .context
+                .python
+                .host_python
+                .clone()
+                .unwrap_or_else(|| target.get_python());
+            host = PythonInterpreter::check_executable(executable, target, &BridgeModel::Cffi)?;
+            host.as_ref()
+        } else {
+            selected
+        }
+        .context("A python interpreter is required for cffi builds but one was not provided")?;
+        let wheel = self.build_cdylib_wheel(
+            runtime,
             |temp_dir| {
                 CffiBindingGenerator::new(interpreter, temp_dir)
                     .context("Failed to initialize Cffi binding generator")
@@ -851,24 +972,21 @@ impl<'a> BuildOrchestrator<'a> {
             );
         }
 
-        ui::status!("📦 Built wheel to {}", wheel_path.display());
-        Ok(BuiltWheel {
-            path: wheel_path,
-            tag: BuiltArtifactTag::Universal,
-        })
+        Ok(wheel)
     }
 
     /// Builds a wheel with uniffi bindings
     #[instrument(skip_all)]
-    fn build_uniffi_wheel(&self, sbom_data: &Option<SbomData>) -> Result<BuiltWheel> {
-        let (wheel_path, _) =
-            self.build_cdylib_wheel(|_temp_dir| Ok(UniFfiBindingGenerator::default()), sbom_data)?;
-
-        ui::status!("📦 Built wheel to {}", wheel_path.display());
-        Ok(BuiltWheel {
-            path: wheel_path,
-            tag: BuiltArtifactTag::Universal,
-        })
+    fn build_uniffi_wheel(
+        &self,
+        runtime: Option<&PythonInterpreter>,
+        sbom_data: &Option<SbomData>,
+    ) -> Result<BuiltWheel> {
+        self.build_cdylib_wheel(
+            runtime,
+            |_temp_dir| Ok(UniFfiBindingGenerator::default()),
+            sbom_data,
+        )
     }
 
     /// Internal implementation for writing a binary wheel.
@@ -880,7 +998,9 @@ impl<'a> BuildOrchestrator<'a> {
         sbom_data: &Option<SbomData>,
         out_dirs: &HashMap<String, PathBuf>,
     ) -> Result<(PathBuf, WheelTag)> {
-        if !self.context.project.metadata24.scripts.is_empty() {
+        if !self.context.project.metadata24.scripts.is_empty()
+            && !self.context.project.has_target_bindings()
+        {
             bail!("Defining scripts and working with a binary doesn't mix well");
         }
 
@@ -905,18 +1025,6 @@ impl<'a> BuildOrchestrator<'a> {
         };
 
         let mut metadata24 = self.context.project.metadata24.clone();
-        // When repair mode bundles external shared library dependencies, use
-        // the shim approach: move the real binary to {dist}.scripts/ in
-        // platlib (where it has a predictable relative path to the bundled
-        // libs directory) and place a Python shim in .data/scripts/ that execs
-        // the real binary.
-        // WASI targets use their own launcher mechanism and cannot be shimmed.
-        let has_external_libs = audited.iter().any(|a| !a.external_libs.is_empty());
-        let use_shim = should_use_bin_shim(
-            self.context.platform.auditwheel,
-            self.context.project.target.is_wasi(),
-            has_external_libs,
-        );
         BinBindingGenerator::prepare_metadata(&mut metadata24, self.context, audited)
             .context("Failed to add the files to the wheel")?;
 
@@ -924,9 +1032,8 @@ impl<'a> BuildOrchestrator<'a> {
             &tag,
             &metadata24,
             audited,
-            use_shim,
             python_interpreter,
-            |_temp_dir| Ok(BinBindingGenerator::new(&metadata24, use_shim)),
+            |_temp_dir| Ok(None::<BinBindingGenerator>),
             sbom_data,
             out_dirs,
         )?;
@@ -940,70 +1047,27 @@ impl<'a> BuildOrchestrator<'a> {
         python_interpreter: Option<&PythonInterpreter>,
         sbom_data: &Option<SbomData>,
     ) -> Result<BuiltWheel> {
-        let result = compile_with_pgo(
-            self.context,
-            python_interpreter,
-            &self.context.project.compile_targets,
-            self.pgo_phase.as_ref(),
-        )
-        .context("Failed to build a binary through cargo")?;
-        let bin_artifacts = extract_bin_artifacts(result.artifacts)?;
-        let mut policies = Vec::with_capacity(bin_artifacts.len());
-        let mut audited_artifacts = Vec::new();
-        for mut artifact in bin_artifacts {
-            self.stage_artifact(&mut artifact)?;
-            let audit_result = self.auditwheel(
-                &artifact,
-                &self.context.platform.platform_tag,
-                python_interpreter,
-            )?;
-            policies.push(audit_result.policy);
-            audited_artifacts.push(AuditedArtifact {
-                artifact,
-                external_libs: audit_result.external_libs,
-                arch_requirements: audit_result.arch_requirements,
-            });
-        }
-        let policy = policies.iter().flatten().min_by_key(|p| p.priority);
-        let platform_tags = self.resolve_platform_tags(policy);
+        let mut inputs = self.compile_and_audit(python_interpreter)?;
 
         let (wheel_path, tag) = self.write_bin_wheel(
             python_interpreter,
-            &mut audited_artifacts,
-            &platform_tags,
+            &mut inputs.audited,
+            &inputs.platform_tags,
             sbom_data,
-            &result.out_dirs,
+            &inputs.out_dirs,
         )?;
-        ui::status!("📦 Built wheel to {}", wheel_path.display());
         // Interpreter-bound binary wheels (pyo3-bin) carry a real python tag; pure
         // standalone bins remain universal (`py3`).
         let artifact_tag = if python_interpreter.is_some() {
             BuiltArtifactTag::interpreter(tag.python().clone())
         } else {
+            ui::status!("📦 Built wheel to {}", wheel_path.display());
             BuiltArtifactTag::Universal
         };
         Ok(BuiltWheel {
             path: wheel_path,
             tag: artifact_tag,
         })
-    }
-
-    /// Builds wheels for a binary project for all given python versions.
-    #[instrument(skip_all)]
-    pub(crate) fn build_bin_wheels(
-        &self,
-        interpreters: &[&PythonInterpreter],
-        sbom_data: &Option<SbomData>,
-    ) -> Result<Vec<BuiltWheel>> {
-        let mut wheels = Vec::new();
-        for &python_interpreter in interpreters {
-            wheels.push(
-                self.build_single_wheel(Some(python_interpreter), |orchestrator| {
-                    orchestrator.build_bin_wheel(Some(python_interpreter), sbom_data)
-                })?,
-            );
-        }
-        Ok(wheels)
     }
 
     /// Generate stub files by building the project then extracting the stubs from the build output
@@ -1013,8 +1077,14 @@ impl<'a> BuildOrchestrator<'a> {
             BridgeModel::PyO3(_) => {
                 let python_interpreter = self.context.python.interpreter.first();
                 let extension_name = &self.context.project.project_layout.extension_name;
-                let (artifact, _) =
-                    self.compile_cdylib(python_interpreter, Some(extension_name))?;
+                let extension = self
+                    .context
+                    .project
+                    .compile_targets
+                    .iter()
+                    .find(|t| !t.target.is_bin())
+                    .context("Missing PyO3 library target")?;
+                let (artifact, _) = self.compile_artifact(python_interpreter, extension)?;
                 let module_introspection = introspect_cdylib(&artifact.path, extension_name)
                     .context(
                         "Failed to introspect the built libraries to generate type stubs, \
@@ -1076,37 +1146,31 @@ fn sdist_output_exclude_pattern(
     }
 }
 
-fn should_use_bin_shim(auditwheel: AuditWheelMode, is_wasi: bool, has_external_libs: bool) -> bool {
+pub(crate) fn should_use_bin_shim(
+    auditwheel: AuditWheelMode,
+    is_wasi: bool,
+    has_external_libs: bool,
+) -> bool {
     matches!(auditwheel, AuditWheelMode::Repair) && !is_wasi && has_external_libs
 }
 
-fn extract_cdylib_artifact(
+fn extract_artifact(
     artifacts: &[HashMap<CrateType, BuildArtifact>],
+    is_bin: bool,
 ) -> Result<BuildArtifact> {
-    let first = artifacts
-        .first()
-        .with_context(|| missing_cdylib_message(None))?;
-    first
-        .get(&CrateType::CDyLib)
-        .cloned()
-        .ok_or_else(|| missing_cdylib_error(None))
-}
-
-fn extract_bin_artifacts(
-    artifacts: Vec<HashMap<CrateType, BuildArtifact>>,
-) -> Result<Vec<BuildArtifact>> {
-    if artifacts.is_empty() {
-        bail!("Cargo didn't build a binary")
+    if is_bin {
+        artifacts
+            .first()
+            .and_then(|a| a.get(&CrateType::Bin))
+            .cloned()
+            .context("Cargo didn't build a binary")
+    } else {
+        artifacts
+            .first()
+            .and_then(|a| a.get(&CrateType::CDyLib))
+            .cloned()
+            .ok_or_else(|| missing_cdylib_error(None))
     }
-    artifacts
-        .into_iter()
-        .map(|artifact| {
-            artifact
-                .get(&CrateType::Bin)
-                .cloned()
-                .ok_or_else(|| anyhow!("Cargo didn't build a binary"))
-        })
-        .collect()
 }
 
 #[cfg(test)]

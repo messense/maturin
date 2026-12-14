@@ -2,8 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
 
-use super::super::{GenerateCI, Platform, ResolvedCIConfig, ResolvedTarget};
-use crate::BridgeModel;
+use super::super::{CiTargets, GenerateCI, Platform, ResolvedCIConfig, ResolvedTarget};
 use crate::pyproject_toml::{CIConfigOverrides, GitHubCIConfig, PlatformCIConfig, TargetCIConfig};
 
 /// Resolve a field using the chain: per-target → platform-level → default.
@@ -40,10 +39,7 @@ fn validate_platform_config(platform_name: &str, config: &PlatformCIConfig) -> R
     Ok(())
 }
 
-fn configured_platforms(
-    github_config: &GitHubCIConfig,
-    bridge_model: &BridgeModel,
-) -> BTreeSet<Platform> {
+fn configured_platforms(github_config: &GitHubCIConfig, has_bin: bool) -> BTreeSet<Platform> {
     let mut platforms = BTreeSet::new();
     if github_config.linux.is_some() {
         platforms.insert(Platform::ManyLinux);
@@ -57,7 +53,7 @@ fn configured_platforms(
     if github_config.macos.is_some() {
         platforms.insert(Platform::Macos);
     }
-    if github_config.emscripten.is_some() && !bridge_model.is_bin() {
+    if github_config.emscripten.is_some() && !has_bin {
         platforms.insert(Platform::Emscripten);
     }
     if github_config.android.is_some() {
@@ -153,8 +149,9 @@ pub(crate) fn resolve_platform_targets(
 pub(crate) fn resolve_config(
     cli: &GenerateCI,
     github_config: Option<&GitHubCIConfig>,
-    bridge_model: &BridgeModel,
+    targets: CiTargets,
 ) -> Result<ResolvedCIConfig> {
+    let has_bin = targets != CiTargets::Library;
     let pytest = cli.pytest
         || github_config
             .and_then(|config| config.pytest)
@@ -174,21 +171,18 @@ pub(crate) fn resolve_config(
         cli.platforms
             .iter()
             .flat_map(|platform| {
-                if matches!(platform, Platform::All) {
-                    if bridge_model.is_bin() {
-                        Platform::defaults()
-                    } else {
-                        Platform::all()
-                    }
-                } else {
-                    std::slice::from_ref(platform)
+                match platform {
+                    // Legacy binary projects require an explicit Android opt-in.
+                    Platform::All if targets == CiTargets::LegacyBin => Platform::defaults(),
+                    Platform::All => Platform::all(),
+                    _ => std::slice::from_ref(platform),
                 }
             })
-            .filter(|platform| !bridge_model.is_bin() || !matches!(platform, Platform::Emscripten))
+            .filter(|platform| !has_bin || !matches!(platform, Platform::Emscripten))
             .copied()
             .collect()
     } else if let Some(config) = github_config {
-        let platforms = configured_platforms(config, bridge_model);
+        let platforms = configured_platforms(config, has_bin);
         if platforms.is_empty() {
             Platform::defaults().iter().copied().collect()
         } else {

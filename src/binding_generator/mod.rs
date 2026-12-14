@@ -1,4 +1,3 @@
-use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
@@ -441,17 +440,13 @@ impl<'writer, 'base, W: ModuleWriterInternal> InstallDest<'writer, 'base, W> {
 /// 2. everything else => install to archive/build as normal
 ///
 /// Note: Writing the pth to the archive is handled by [BuildContext], not here
-pub fn generate_binding<W, A>(
+pub fn generate_binding<W: ModuleWriterInternal>(
     writer: &mut VirtualWriter<W>,
-    generator: &mut (impl BindingGenerator + ?Sized),
+    mut extension: Option<&mut impl BindingGenerator>,
     context: &BuildContext,
-    artifacts: &[A],
+    artifacts: &[crate::auditwheel::AuditedArtifact],
     out_dirs: &HashMap<String, PathBuf>,
-) -> Result<()>
-where
-    W: ModuleWriterInternal,
-    A: Borrow<BuildArtifact>,
-{
+) -> Result<()> {
     // 1. Install the python packages and wheel `include` files
     if !context.project.editable {
         write_python_packages(
@@ -478,8 +473,22 @@ where
 
     {
         let mut dest = InstallDest::new(writer, ext_location);
-        for artifact in artifacts {
-            let artifact = artifact.borrow();
+        for audited in artifacts {
+            let artifact = &audited.artifact;
+            let mut bin;
+            let generator: &mut dyn BindingGenerator = if audited.is_bin {
+                let use_shim = crate::build_orchestrator::should_use_bin_shim(
+                    context.platform.auditwheel,
+                    context.project.target.is_wasi(),
+                    !audited.external_libs.is_empty(),
+                );
+                bin = BinBindingGenerator::new(&context.project.metadata24, use_shim);
+                &mut bin
+            } else {
+                extension
+                    .as_deref_mut()
+                    .context("Missing extension binding generator")?
+            };
             let GeneratorOutput {
                 artifact_target,
                 artifact_source_override,
@@ -489,7 +498,8 @@ where
 
             dest.add_artifact(&artifact_target, &source)?;
             dest.add_generated_files(additional_files)?;
-            if let Some(import_lib) = &artifact.import_lib_path
+            if !audited.is_bin
+                && let Some(import_lib) = &artifact.import_lib_path
                 && context.artifact.include_import_lib
             {
                 dest.add_import_lib(import_lib, &module)?;
@@ -505,6 +515,9 @@ where
     // 4. Install type stubs
     let ext_name = &context.project.project_layout.extension_name;
     match &context.project.project_layout.placement {
+        // An annotated binary-only selection (including `-b bin`) excludes
+        // the extension's stubs. Preserve legacy binary wheel contents.
+        _ if extension.is_none() && context.project.has_target_bindings() => {}
         crate::ExtensionPlacement::Wrapped => {
             let type_stub = context
                 .project

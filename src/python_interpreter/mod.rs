@@ -21,7 +21,9 @@ mod cross_compile;
 mod discovery;
 mod resolver;
 
-pub(crate) use self::discovery::{detect_arch_from_python, detect_target_from_cross_python};
+pub(crate) use self::discovery::{
+    detect_arch_from_python, detect_target_from_cross_python, generic_interpreters,
+};
 pub(crate) use self::resolver::InterpreterResolver;
 
 /// Returns CPython's `SOABI_PLATFORM` for `target`, if it can be derived from the

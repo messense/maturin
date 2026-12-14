@@ -1,0 +1,11 @@
+[build-system]
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
+
+[tool.maturin]
+editable-profile = "dev"
+targets = [
+    { name = "my_library", kind = "cdylib", bindings = "pyo3" },
+    { name = "fast", kind = "bin", bindings = "bin" },
+    { name = "runner", kind = "bin", bindings = "pyo3" },
+]

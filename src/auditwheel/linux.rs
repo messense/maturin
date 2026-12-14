@@ -7,10 +7,12 @@
 //! auditing, external dependency discovery via lddtree, versioned symbol
 //! checking, and binary patching via `patchelf` (SONAME, DT_NEEDED, RPATH).
 
-use super::audit::{get_sysroot_path, is_elf_libpython, relpath};
+use super::audit::{PythonLinkage, get_sysroot_path, is_elf_libpython, standalone_python_error};
 use super::musllinux::host_musl_version;
 use super::policy::{MANYLINUX_POLICIES, MUSLLINUX_POLICIES, Policy};
-use super::repair::{AuditResult, AuditedArtifact, GraftedLib, PatchKind, WheelRepairer};
+use super::repair::{
+    AuditResult, AuditedArtifact, GraftedLib, PatchKind, RepairPaths, WheelRepairer,
+};
 use super::{PlatformTag, patchelf};
 use crate::artifact::BuildArtifact;
 use crate::target::{Arch, Target};
@@ -478,8 +480,8 @@ pub struct ElfRepairer {
     pub target: Target,
     /// Path to the project's Cargo.toml (used to extract RUSTFLAGS library paths).
     pub manifest_path: PathBuf,
-    /// Whether the artifact is allowed to link libpython (bin bindings only).
-    pub allow_linking_libpython: bool,
+    /// Python runtime linkage policy for this artifact.
+    pub python_linkage: PythonLinkage,
 }
 
 impl WheelRepairer for ElfRepairer {
@@ -495,7 +497,7 @@ impl WheelRepairer for ElfRepairer {
             self.platform_tag,
             &self.target,
             ld_paths,
-            self.allow_linking_libpython,
+            self.python_linkage,
         )?;
         Ok(AuditResult::with_policy(policy, external_libs))
     }
@@ -521,11 +523,7 @@ impl WheelRepairer for ElfRepairer {
 
     fn patch(&self, audited: &[AuditedArtifact], kind: &PatchKind<'_>) -> Result<()> {
         match kind {
-            PatchKind::Repair {
-                grafted,
-                libs_dir,
-                artifact_dir,
-            } => self.patch_repair(audited, grafted, libs_dir, artifact_dir),
+            PatchKind::Repair { grafted, paths } => self.patch_repair(audited, grafted, paths),
             PatchKind::Editable => self.patch_editable(audited),
         }
     }
@@ -536,8 +534,7 @@ impl ElfRepairer {
         &self,
         audited: &[AuditedArtifact],
         grafted: &[GraftedLib],
-        libs_dir: &Path,
-        artifact_dir: &Path,
+        paths: &RepairPaths<'_>,
     ) -> Result<()> {
         patchelf::verify_patchelf()?;
 
@@ -609,7 +606,7 @@ impl ElfRepairer {
                 continue;
             }
             let old_rpaths = patchelf::get_rpath(&aa.artifact.path)?;
-            let rel = relpath(libs_dir, artifact_dir)?;
+            let rel = paths.relative_libs_dir(aa)?;
             let rel_slash = rel
                 .to_slash()
                 .with_context(|| format!("computed rpath is not valid UTF-8: {}", rel.display()))?;
@@ -709,8 +706,9 @@ fn get_policy_and_libs(
     platform_tag: Option<PlatformTag>,
     target: &Target,
     ld_paths: Vec<PathBuf>,
-    allow_linking_libpython: bool,
+    python_linkage: PythonLinkage,
 ) -> Result<(Policy, Vec<Library>)> {
+    let allow_linking_libpython = python_linkage == PythonLinkage::Allowed;
     let (policy, should_repair) =
         auditwheel_rs(artifact, target, platform_tag, allow_linking_libpython).with_context(
             || {
@@ -737,14 +735,18 @@ fn get_policy_and_libs(
         if !allow_linking_libpython
             && let Some(runtime) = external_libs.iter().find(|lib| is_elf_libpython(&lib.name))
         {
-            let link = match external_libs
+            let via = external_libs
                 .iter()
                 .find(|lib| lib.needed.contains(&runtime.name))
-            {
-                Some(helper) => format!("{} via {}", runtime.name, helper.name),
-                None => runtime.name.clone(),
-            };
-            return Err(AuditWheelError::LinksLibPythonError(link).into());
+                .map(|lib| lib.name.as_str());
+            if python_linkage == PythonLinkage::Library {
+                let link = match via {
+                    Some(helper) => format!("{} via {helper}", runtime.name),
+                    None => runtime.name.clone(),
+                };
+                return Err(AuditWheelError::LinksLibPythonError(link).into());
+            }
+            return Err(standalone_python_error(&artifact.path, &runtime.name, via));
         }
         if allow_linking_libpython {
             external_libs
@@ -1045,7 +1047,7 @@ edition = "2021"
             }),
             &target,
             Vec::new(),
-            false,
+            super::PythonLinkage::Library,
         )
         .unwrap_err();
 
@@ -1631,7 +1633,94 @@ edition = "2021"
     }
 
     #[test]
+    fn python_linkage_is_checked_per_artifact_even_when_skipping_repair() {
+        use crate::artifact::{BuildArtifact, CargoOutputState};
+        use crate::{AuditWheelMode, BridgeModel, BuildOrchestrator, PlatformTag};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        let mut ctx = crate::build_orchestrator::tests::synthetic_pyo3_context(
+            dir.path(),
+            target,
+            None,
+            Vec::new(),
+        );
+        let artifact = BuildArtifact {
+            path: dir.path().join("runner"),
+            import_lib_path: None,
+            debuginfo_path: None,
+            linked_paths: Vec::new(),
+            thin_artifacts: Vec::new(),
+            staging: CargoOutputState::NotStaged,
+        };
+        let runtime = "libpython3.13t.so.1.0";
+        fs_err::write(
+            &artifact.path,
+            build_synthetic_elf64(false, 62, &[runtime], &[], false),
+        )
+        .unwrap();
+        let tags = [PlatformTag::manylinux2014()];
+        let embedding = BridgeModel::Bin(ctx.project.bridge().pyo3().cloned());
+        // Without explicit per-target bindings, skipping audit remains a no-op.
+        BuildOrchestrator::new(&ctx)
+            .auditwheel(&artifact, &tags, None, &BridgeModel::Bin(None))
+            .unwrap();
+        ctx.project.pyproject_toml = Some(
+            toml::from_str(
+                r#"[build-system]
+                requires = ["maturin"]
+                [[tool.maturin.targets]]
+                name = "runner"
+                bindings = "bin"
+                "#,
+            )
+            .unwrap(),
+        );
+        for mode in [AuditWheelMode::Skip, AuditWheelMode::Repair] {
+            ctx.platform.auditwheel = mode;
+            let build = BuildOrchestrator::new(&ctx);
+            let err = build
+                .auditwheel(&artifact, &tags, None, &BridgeModel::Bin(None))
+                .unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.contains("runner") && message.contains(runtime),
+                "{message}"
+            );
+            assert!(message.contains("bindings = \"pyo3\""), "{message}");
+            let result = build
+                .auditwheel(&artifact, &tags, None, &embedding)
+                .unwrap();
+            assert!(result.external_libs.is_empty());
+        }
+        let build = BuildOrchestrator::new(&ctx);
+        let err = build
+            .auditwheel(&artifact, &tags, None, ctx.project.bridge())
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("extension-module"));
+
+        for name in ["libpython3.so", "libpython3.13d.so.1.0", "libpypy3.11-c.so"] {
+            fs_err::write(
+                &artifact.path,
+                build_synthetic_elf64(false, 62, &[name], &[(name, &["PYTHON_3"])], false),
+            )
+            .unwrap();
+            let err = build
+                .auditwheel(&artifact, &tags, None, &BridgeModel::Bin(None))
+                .unwrap_err();
+            assert!(err.to_string().contains(name), "{err:#}");
+            let (_, should_repair) =
+                super::auditwheel_rs(&artifact, &ctx.project.target, Some(tags[0]), true).unwrap();
+            assert!(
+                !should_repair,
+                "embedding should not require grafting {name}"
+            );
+        }
+    }
+
+    #[test]
     fn repair_checks_indirect_python_linkage_without_grafting_the_runtime() {
+        use super::PythonLinkage;
         use crate::PlatformTag;
         use crate::artifact::{BuildArtifact, CargoOutputState};
 
@@ -1651,13 +1740,13 @@ edition = "2021"
             build_synthetic_elf64(false, 62, &[helper], &[], false),
         )
         .unwrap();
-        let audit = |allow_linking_libpython| {
+        let audit = |linkage| {
             super::get_policy_and_libs(
                 &artifact,
                 Some(PlatformTag::manylinux2014()),
                 &target,
                 vec![dir.path().to_path_buf()],
-                allow_linking_libpython,
+                linkage,
             )
         };
         for runtime in ["libpython3.so", "libpython3.13d.so.1.0", "libpypy3.11-c.so"] {
@@ -1671,9 +1760,9 @@ edition = "2021"
                 build_synthetic_elf64(false, 62, &[], &[], false),
             )
             .unwrap();
-            let err = format!("{:#}", audit(false).unwrap_err());
-            assert!(err.contains(&format!("{runtime} via {helper}")), "{err}");
-            let (_, libs) = audit(true).unwrap();
+            let err = audit(PythonLinkage::StandaloneBin).unwrap_err().to_string();
+            assert!(err.contains(runtime) && err.contains(helper), "{err}");
+            let (_, libs) = audit(PythonLinkage::Allowed).unwrap();
             let names: Vec<_> = libs.iter().map(|lib| lib.name.as_str()).collect();
             assert_eq!(names, [helper], "embedding must not graft {runtime}");
         }
@@ -1718,7 +1807,8 @@ edition = "2021"
         assert_eq!(policy.name, "manylinux_2_17");
         assert!(should_repair);
 
-        let make_artifact = |with_ext: bool, with_linked: bool| AuditedArtifact {
+        let make_artifact = |is_bin, with_ext: bool, with_linked: bool| AuditedArtifact {
+            is_bin,
             artifact: BuildArtifact {
                 path: elf_path.clone(),
                 import_lib_path: None,
@@ -1749,21 +1839,37 @@ edition = "2021"
             platform_tag: None,
             target,
             manifest_path: temp_dir.path().join("Cargo.toml"),
-            allow_linking_libpython: false,
+            python_linkage: super::PythonLinkage::Library,
         };
-        let repair_batch = [make_artifact(true, false), make_artifact(false, true)];
+        let repair_batch = [
+            make_artifact(false, true, false),
+            make_artifact(true, true, false),
+            make_artifact(true, false, true),
+        ];
+        let paths = super::RepairPaths {
+            libs_dir: Path::new("pkg.libs"),
+            extension_dir: Path::new("ns/pkg"),
+            scripts_dir: Path::new("pkg.scripts"),
+        };
+        assert_eq!(
+            paths.relative_libs_dir(&repair_batch[0]).unwrap(),
+            Path::new("../../pkg.libs")
+        );
+        assert_eq!(
+            paths.relative_libs_dir(&repair_batch[1]).unwrap(),
+            Path::new("../pkg.libs")
+        );
         let repair_kind = PatchKind::Repair {
             grafted: &[],
-            libs_dir: Path::new("pkg.libs"),
-            artifact_dir: Path::new("pkg"),
+            paths,
         };
         assert_eq!(
             repairer.patch_required(&repair_batch, &repair_kind),
-            vec![true, false]
+            vec![true, true, false]
         );
         assert_eq!(
             repairer.patch_required(&repair_batch, &PatchKind::Editable),
-            vec![false, true]
+            vec![false, false, true]
         );
     }
 }

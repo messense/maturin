@@ -237,7 +237,7 @@
       "default": {}
     },
     "targets": {
-      "description": "Cargo compile targets",
+      "description": "Cargo compile targets with their optional bindings.",
       "type": [
         "array",
         "null"
@@ -357,6 +357,17 @@
       "description": "Cargo compile target",
       "type": "object",
       "properties": {
+        "bindings": {
+          "description": "Bindings for this target. On binaries, `bin` means standalone and `pyo3` embeds Python.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Bindings"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "kind": {
           "description": "Kind of target (\"bin\", \"cdylib\")",
           "anyOf": [

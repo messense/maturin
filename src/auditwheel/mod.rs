@@ -18,11 +18,14 @@ mod windows;
 pub use crate::target::PlatformTag;
 #[cfg(feature = "sbom")]
 pub use audit::get_sysroot_path;
+pub(crate) use audit::{PythonLinkage, check_standalone_bin};
 pub use linux::ElfRepairer;
 #[cfg(feature = "auditwheel")]
 pub use macos::MacOSRepairer;
 pub use policy::Policy;
 pub use repair::{
-    AuditResult, AuditedArtifact, PatchKind, WheelRepairer, log_grafted_libs, prepare_grafted_libs,
+    AuditResult, AuditedArtifact, PatchKind, RepairPaths, WheelRepairer, log_grafted_libs,
+    prepare_grafted_libs,
 };
 pub use windows::WindowsRepairer;
+pub(crate) use windows::places_windows_dlls_at_root;

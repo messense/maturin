@@ -2,14 +2,113 @@ use crate::target::Target;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
-/// Recognize CPython and PyPy runtimes consistently in the manylinux/musllinux
-/// policy checks and the list of libraries to graft.
+/// Whether a target can rely on a Python runtime at load time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PythonLinkage {
+    Library,
+    StandaloneBin,
+    /// Embedding binaries and legacy binaries without per-target bindings.
+    Allowed,
+}
+
+/// Recognize CPython and PyPy runtimes consistently in the standalone check,
+/// the manylinux/musllinux policy checks, and the list of libraries to graft.
 pub(super) fn is_elf_libpython(name: &str) -> bool {
     static ELF_PYTHON: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^lib(?:python3(?:\.\d+[dmut]*)?|pypy3(?:\.\d+)?-c)\.so(?:\.\d+)*$")
             .unwrap()
     });
     ELF_PYTHON.is_match(super::repair::leaf_filename(name))
+}
+
+/// A standalone binary must not depend on the Python runtime, even when
+/// repair is disabled: embedding Python changes the wheel's interpreter tag.
+/// Check direct imports here; repair also checks the resolved dependencies.
+pub(crate) fn check_standalone_bin(path: &Path) -> Result<()> {
+    use goblin::Object;
+    use goblin::mach::{Mach, SingleArch};
+
+    let bytes = fs_err::read(path)?;
+    let dll;
+    let python = match Object::parse(&bytes) {
+        Ok(Object::Elf(elf)) => elf
+            .libraries
+            .into_iter()
+            .find(|name| is_elf_libpython(name)),
+        Ok(Object::PE(pe)) => {
+            dll = super::pe_patch::python_dll(&bytes, &pe)?;
+            dll.as_deref()
+        }
+        Ok(Object::Mach(Mach::Binary(macho))) => return check_mach_bin(path, &macho),
+        Ok(Object::Mach(Mach::Fat(fat))) => {
+            for arch in &fat {
+                if let SingleArch::MachO(macho) = arch? {
+                    check_mach_bin(path, &macho)?;
+                }
+            }
+            None
+        }
+        // Leave format errors to the platform audit, if enabled.
+        _ => None,
+    };
+    if let Some(name) = python {
+        return Err(standalone_python_error(path, name, None));
+    }
+    Ok(())
+}
+
+pub(super) fn standalone_python_error(path: &Path, name: &str, via: Option<&str>) -> anyhow::Error {
+    let via = via.map(|lib| format!(" via `{lib}`")).unwrap_or_default();
+    anyhow::anyhow!(
+        "Standalone binary `{}` links the Python runtime (`{name}`){via}. \
+         Set `bindings = \"pyo3\"` in its `[[tool.maturin.targets]]` entry to embed Python.",
+        path.display()
+    )
+}
+
+fn check_mach_bin(path: &Path, macho: &goblin::mach::MachO<'_>) -> Result<()> {
+    if let Some(name) = macho.libs.iter().find(|name| is_macos_libpython(name)) {
+        return Err(standalone_python_error(path, name, None));
+    }
+    // The companion cdylib needs -undefined dynamic_lookup. Those rustflags
+    // also reach the executable, which has no host to resolve strong imports.
+    const DYNAMIC_LOOKUP_ORDINAL: u16 = 0xfe;
+    for entry in macho.symbols() {
+        let (name, symbol) = entry?;
+        if symbol.is_undefined() && symbol.n_desc >> 8 == DYNAMIC_LOOKUP_ORDINAL {
+            if name.starts_with("_Py") || name.starts_with("__Py") {
+                return Err(standalone_python_error(path, name, None));
+            }
+            if symbol.n_desc & goblin::mach::symbols::N_WEAK_REF == 0 {
+                bail!(
+                    "Standalone binary `{}` has unresolved symbol `{name}`",
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Match CPython and PyPy dylibs and framework builds, including
+/// free-threaded Python. This is also needed without the macOS repair feature.
+pub(super) fn is_macos_libpython(name: &str) -> bool {
+    if Path::new(name).components().any(|c| {
+        matches!(
+            c.as_os_str().to_str(),
+            Some("Python.framework" | "PythonT.framework")
+        )
+    }) {
+        return true;
+    }
+    let leaf = super::repair::leaf_filename(name);
+    if let Some(rest) = leaf.strip_prefix("libpython3") {
+        return rest.starts_with('.') || rest.starts_with("t.") || rest.starts_with("d.");
+    }
+    static PYPY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^libpypy3(?:\.\d+)?-c(?:\.\d+)*\.dylib$").unwrap()
+    });
+    PYPY.is_match(leaf)
 }
 
 /// Get sysroot path from target C compiler

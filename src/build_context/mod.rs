@@ -1,11 +1,14 @@
 mod builder;
+mod targets;
 
 pub use builder::BuildContextBuilder;
+#[cfg(feature = "scaffolding")]
+pub(crate) use builder::resolve_project_targets;
 
 use crate::cargo_options::CargoOptions;
 use crate::compression::CompressionOptions;
 use crate::project_layout::ProjectLayout;
-use crate::pyproject_toml::ConditionalFeature;
+use crate::pyproject_toml::{ConditionalFeature, FeatureConditionEnv, FeatureSpec};
 use crate::target::{AuditWheelMode, MacosDeploymentTargets, PlatformTag, WheelTag};
 use crate::{
     BridgeModel, Metadata24, PyProjectToml, PythonInterpreter, Target, pyproject_toml::SbomConfig,
@@ -17,6 +20,25 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// A selected Cargo target and the bindings used to compile its artifact.
+#[derive(Clone, Debug)]
+pub struct CompileTarget {
+    /// Target in the root Cargo package.
+    pub target: cargo_metadata::Target,
+    /// Controls linking and Python configuration for this target.
+    pub bridge: BridgeModel,
+}
+
+/// An embedding binary needs an exact interpreter even alongside an abi3 extension.
+pub(crate) fn wheel_bridge<'a>(
+    bridge: &'a BridgeModel,
+    mut bridges: impl Iterator<Item = &'a BridgeModel>,
+) -> &'a BridgeModel {
+    bridges
+        .find(|b| matches!(b, BridgeModel::Bin(Some(_))))
+        .unwrap_or(bridge)
+}
+
 /// The input part of the build context.
 ///
 /// Contains static information about the project being built, such as its
@@ -24,7 +46,7 @@ use std::sync::Arc;
 /// is generally independent of the target Python interpreter.
 #[derive(Clone, Debug)]
 pub struct ProjectContext {
-    /// The bridge model used by this project
+    /// The extension's bridge, or the binary bridge for binary-only projects.
     pub bridge: BridgeModel,
     /// The platform, i.e. os and pointer width
     pub target: Target,
@@ -54,14 +76,72 @@ pub struct ProjectContext {
     pub cargo_options: CargoOptions,
     /// Cargo features conditionally enabled based on the target Python version/implementation
     pub conditional_features: Vec<ConditionalFeature>,
-    /// List of Cargo targets to compile
-    pub compile_targets: Vec<cargo_metadata::Target>,
+    /// Cargo targets to compile, with the bindings of each
+    pub compile_targets: Vec<CompileTarget>,
+}
+
+impl CargoOptions {
+    /// Resolve the same Cargo features for detection, validation and compilation.
+    pub(crate) fn for_interpreter(
+        &self,
+        conditional: &[ConditionalFeature],
+        interpreter: &PythonInterpreter,
+    ) -> CargoOptions {
+        let mut options = self.clone();
+        let env = FeatureConditionEnv {
+            major: interpreter.major,
+            minor: interpreter.minor,
+            implementation_name: &interpreter.implementation_name,
+        };
+        for feature in FeatureSpec::resolve_conditional(conditional, &env) {
+            if !options.features.contains(&feature) {
+                tracing::debug!("Enabling conditional feature {feature} for {interpreter}");
+                options.features.push(feature);
+            }
+        }
+        options
+    }
+}
+
+impl BuildContext {
+    pub(crate) fn cargo_options_for(
+        &self,
+        interpreter: Option<&PythonInterpreter>,
+    ) -> CargoOptions {
+        // An annotated py3-none wheel has no runtime interpreter, but its
+        // build interpreter can still select shared conditional features.
+        let interpreter = interpreter.or_else(|| {
+            let first = self.python.interpreter.first();
+            first.filter(|_| self.project.has_target_bindings())
+        });
+        match interpreter {
+            Some(python) => self
+                .project
+                .cargo_options
+                .for_interpreter(&self.project.conditional_features, python),
+            None => self.project.cargo_options.clone(),
+        }
+    }
 }
 
 impl ProjectContext {
     /// Bridge model
     pub fn bridge(&self) -> &BridgeModel {
         &self.bridge
+    }
+
+    /// The bridge that determines interpreter discovery and wheel tags.
+    pub fn wheel_bridge(&self) -> &BridgeModel {
+        wheel_bridge(&self.bridge, self.compile_targets.iter().map(|t| &t.bridge))
+    }
+
+    /// Whether `[tool.maturin] targets` sets bindings per target, which
+    /// packages the listed library and binaries together.
+    pub(crate) fn has_target_bindings(&self) -> bool {
+        self.pyproject_toml
+            .as_ref()
+            .and_then(PyProjectToml::target_bindings)
+            .is_some()
     }
 
     /// Directory holding the compiled artifact relative to the wheel root.

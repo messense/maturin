@@ -9,6 +9,8 @@ mod environment;
 mod errors;
 #[path = "run/integration.rs"]
 mod integration;
+#[path = "run/mixed_targets.rs"]
+mod mixed_targets;
 #[path = "run/pep517.rs"]
 mod pep517;
 #[path = "run/pgo.rs"]

@@ -9,9 +9,9 @@ use super::{
     PyO3MetadataRaw, StableAbi, StableAbiKind, StableAbiVersion,
 };
 use crate::pyproject_toml::{FeatureConditionEnv, FeatureSpec};
-use crate::{CargoOptions, PyProjectToml};
+use crate::{CargoOptions, PyProjectToml, TargetTriple};
 use anyhow::{Context, Result, bail};
-use cargo_metadata::{CrateType, Metadata, Node, PackageId, TargetKind};
+use cargo_metadata::{CrateType, Metadata, Node, PackageId, Target, TargetKind};
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
 
@@ -44,7 +44,6 @@ pub fn find_bridge_with_deps(
     bridge: Option<Bindings>,
     deps: &CrateDependencies,
 ) -> Result<BridgeModel> {
-    let no_extra_features = HashMap::new();
     let root_package = cargo_metadata
         .root_package()
         .context("Expected cargo to return metadata with root_package")?;
@@ -65,7 +64,57 @@ pub fn find_bridge_with_deps(
         })
         .flat_map(|target| target.crate_types.iter().cloned())
         .collect();
+    find_bridge_for_crate_types(cargo_metadata, bridge, deps, &targets)
+}
 
+/// Resolve bindings for one explicitly selected target, not its siblings.
+pub(crate) fn find_target_bridge(
+    metadata: &Metadata,
+    deps: &CrateDependencies,
+    target: &Target,
+    bindings: Option<Bindings>,
+) -> Result<BridgeModel> {
+    if !target.is_bin() {
+        if bindings == Some(Bindings::Bin) {
+            bail!("`bin` bindings are not valid for a library target");
+        }
+        // Even a plain library is built with `--crate-type cdylib`.
+        return find_bridge_for_crate_types(metadata, bindings, deps, &[CrateType::CDyLib]);
+    }
+
+    let requested = match bindings {
+        Some(Bindings::Bin) => return Ok(BridgeModel::Bin(None)),
+        Some(Bindings::PyO3) => PyO3Crate::PyO3,
+        Some(Bindings::PyO3Ffi) => PyO3Crate::PyO3Ffi,
+        Some(other) => bail!("`{other}` bindings are not valid for a binary target"),
+        // A PyO3 dependency is usually there for the extension, so it doesn't
+        // tell whether the binary embeds Python. Guessing wrong would either
+        // narrow the wheel to one CPython version or fail to link.
+        None => match find_pyo3_bindings(metadata, deps, None)? {
+            Some(pyo3) => bail!(
+                "Binary `{}` depends on `{}`. Set `bindings = \"bin\"` in its \
+                 `[[tool.maturin.targets]]` entry for a standalone executable, \
+                 or `bindings = \"{}\"` if it embeds Python",
+                target.name,
+                pyo3.crate_name,
+                pyo3.crate_name
+            ),
+            None => return Ok(BridgeModel::Bin(None)),
+        },
+    };
+    let pyo3 = find_pyo3_bindings(metadata, deps, Some(requested))?.with_context(|| {
+        format!("`{requested}` bindings require a `{requested}` Cargo dependency")
+    })?;
+    Ok(BridgeModel::Bin(Some(pyo3)))
+}
+
+fn find_bridge_for_crate_types(
+    cargo_metadata: &Metadata,
+    bridge: Option<Bindings>,
+    deps: &CrateDependencies,
+    targets: &[CrateType],
+) -> Result<BridgeModel> {
+    let no_extra_features = HashMap::new();
     let bridge = if let Some(bindings) = bridge {
         match bindings {
             Bindings::Cffi => BridgeModel::Cffi,
@@ -350,7 +399,7 @@ fn has_stable_abi_from_kind(
 /// Version and package metadata are taken from a single unambiguous dependency
 /// node. Multiple remaining versions of `pyo3`/`pyo3-ffi` are an error: a
 /// [`PyO3`] value can only represent one package identity.
-fn find_pyo3_bindings(
+pub(crate) fn find_pyo3_bindings(
     cargo_metadata: &Metadata,
     deps: &CrateDependencies,
     requested_crate: Option<PyO3Crate>,
@@ -492,17 +541,267 @@ pub struct CrateDependencies<'a> {
     /// (Bindings crate name, version) -> features resolved for the current
     /// crate only via `cargo tree`. Empty when verification didn't run.
     scoped_features: HashMap<(String, semver::Version), Vec<String>>,
-    cargo_metadata: &'a Metadata,
+    pub(crate) cargo_metadata: &'a Metadata,
 }
 
 impl<'a> CrateDependencies<'a> {
+    /// Only dependencies linked into the selected targets can determine their
+    /// bindings. Preserve legacy detection for unannotated target lists.
+    pub(crate) fn resolve_for_project(
+        metadata: &'a mut Metadata,
+        options: &CargoOptions,
+        pyproject: Option<&PyProjectToml>,
+        cli: Option<Bindings>,
+        use_project_features: bool,
+    ) -> Result<Self> {
+        let Some(entries) = pyproject.and_then(PyProjectToml::target_bindings) else {
+            return Self::resolve(metadata, options);
+        };
+        let mut scoped = scoped_dependency_features(metadata, options, "normal,no-proc-macro")?;
+        // An optional binding crate can be enabled by a Python-specific feature.
+        // Discover its version before choosing interpreters, without treating
+        // conditional ABI features as unconditional. Validate each wheel later.
+        let root = metadata.root_package().context("No root package found")?;
+        let has_pyo3 = scoped.keys().any(|(name, _)| name == "pyo3");
+        let has_ffi = scoped.keys().any(|(name, _)| name == "pyo3-ffi");
+        let needs_discovery = entries.iter().any(|entry| {
+            let binary = root.targets.iter().any(|t| t.is_bin() && entry.matches(t));
+            let binding = if binary {
+                entry.bindings
+            } else {
+                cli.or(entry.bindings)
+                    .or_else(|| pyproject.and_then(PyProjectToml::bindings))
+            };
+            match binding {
+                // Only an explicit embedding target requires this exact crate.
+                Some(Bindings::PyO3) if binary => !has_pyo3,
+                Some(Bindings::PyO3) | None => !has_pyo3 && !has_ffi,
+                Some(Bindings::PyO3Ffi) => !has_ffi,
+                _ => false,
+            }
+        });
+        if needs_discovery
+            && use_project_features
+            && let Some(specs) = pyproject
+                .and_then(|p| p.maturin())
+                .and_then(|m| m.features.clone())
+        {
+            let mut discovery = options.clone();
+            let mut optional = HashMap::new();
+            let conditions = FeatureSpec::split(specs).1;
+            // CI has no interpreter. Only infer features common to every way
+            // of enabling an optional dependency, including its own defaults.
+            for condition in &conditions {
+                let mut candidate = options.clone();
+                candidate.features.push(condition.feature.clone());
+                let graph =
+                    scoped_dependency_features(metadata, &candidate, "normal,no-proc-macro")?;
+                for (key, features) in graph {
+                    if scoped.contains_key(&key) || !BINDINGS_CRATES.contains(&key.0.as_str()) {
+                        continue;
+                    }
+                    optional
+                        .entry(key)
+                        .and_modify(|common: &mut Vec<String>| {
+                            common.retain(|feature| features.contains(feature));
+                        })
+                        .or_insert(features);
+                }
+                discovery.features.push(condition.feature.clone());
+            }
+            // Weak dependency features (`helper?/python`) can require a
+            // second feature to activate the dependency. Discover the crate
+            // without assuming any ABI from the union of all conditions.
+            if conditions.len() > 1 {
+                let graph =
+                    scoped_dependency_features(metadata, &discovery, "normal,no-proc-macro")?;
+                for key in graph.into_keys() {
+                    if !scoped.contains_key(&key) && BINDINGS_CRATES.contains(&key.0.as_str()) {
+                        optional.entry(key).or_default();
+                    }
+                }
+            }
+            if !optional.is_empty() {
+                let manifest = metadata
+                    .root_package()
+                    .context("No root package found")?
+                    .manifest_path
+                    .clone();
+                *metadata = crate::project_layout::ProjectResolver::resolve_cargo_metadata(
+                    manifest.as_std_path(),
+                    &discovery,
+                )?;
+                scoped.extend(optional);
+            }
+        }
+        Self::from_scoped_features(metadata, scoped)
+    }
+
+    pub(crate) fn from_scoped_features(
+        metadata: &'a Metadata,
+        scoped: HashMap<(String, semver::Version), Vec<String>>,
+    ) -> Result<Self> {
+        let mut nodes = current_crate_dependencies(metadata)?;
+        for (name, candidates) in &mut nodes {
+            candidates.retain(|node| {
+                scoped.contains_key(&(name.to_string(), metadata[&node.id].version.clone()))
+            });
+        }
+        Ok(Self {
+            nodes,
+            scoped_features: scoped,
+            cargo_metadata: metadata,
+        })
+    }
+
+    // A combined `cargo tree` unions the features of both universal2 slices.
+    // Check the actual graph of each architecture before choosing an ABI.
+    fn wheel_graphs(&self, mut options: CargoOptions) -> Result<Vec<Self>> {
+        let resolve = |options: &CargoOptions| {
+            let features =
+                scoped_dependency_features(self.cargo_metadata, options, "normal,no-proc-macro")?;
+            Self::from_scoped_features(self.cargo_metadata, features)
+        };
+        if options.target == Some(TargetTriple::Universal2) {
+            ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+                .into_iter()
+                .map(|triple| {
+                    options.target = Some(TargetTriple::Regular(triple.into()));
+                    resolve(&options)
+                })
+                .collect()
+        } else {
+            Ok(vec![resolve(&options)?])
+        }
+    }
+
+    /// Embedding needs exact-version wheels, but Cargo's shared abi3 features
+    /// still impose a minimum on interpreters that can use that ABI.
+    pub(crate) fn embedding_interpreters(
+        &self,
+        options: &CargoOptions,
+        conditional: &[crate::pyproject_toml::ConditionalFeature],
+        candidates: Vec<crate::PythonInterpreter>,
+        discover: bool,
+    ) -> Result<Vec<crate::PythonInterpreter>> {
+        let mut graphs = HashMap::new();
+        let mut compatible = Vec::new();
+        for python in candidates {
+            if !python.interpreter_kind.is_cpython() {
+                if discover {
+                    continue;
+                }
+                bail!("Embedding Python in a binary requires CPython, not {python}");
+            }
+            let active = options.for_interpreter(conditional, &python);
+            let slices =
+                if conditional.is_empty() && options.target != Some(TargetTriple::Universal2) {
+                    std::slice::from_ref(self)
+                } else {
+                    match graphs.entry(active.features.clone()) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(self.wheel_graphs(active)?)
+                        }
+                    }
+                    .as_slice()
+                };
+            let mut minimum = None;
+            for deps in slices {
+                for kind in [StableAbiKind::Abi3t, StableAbiKind::Abi3] {
+                    if python.has_stable_api(kind)
+                        && let Some(abi) = has_stable_abi_from_kind(deps, &HashMap::new(), kind)?
+                    {
+                        minimum = minimum.max(abi.version.min_version());
+                        break;
+                    }
+                }
+            }
+            if let Some((major, minor)) = minimum
+                && (python.major, python.minor) < (usize::from(major), usize::from(minor))
+            {
+                if discover {
+                    continue;
+                }
+                bail!(
+                    "Cannot embed {python}: PyO3's stable ABI features require Python {major}.{minor} or newer"
+                );
+            }
+            compatible.push(python);
+        }
+        Ok(compatible)
+    }
+
+    /// A wheel may only advertise an ABI enabled by Cargo for its actual
+    /// interpreter. Feature aliases and optional dependencies can enable ABI
+    /// features indirectly, so inspect Cargo's graph rather than feature names.
+    pub(crate) fn select_wheel_abi(
+        &self,
+        binding: &mut PyO3,
+        options: &CargoOptions,
+        conditional: &[crate::pyproject_toml::ConditionalFeature],
+        interpreters: &[crate::PythonInterpreter],
+    ) -> Result<()> {
+        let mut graphs = HashMap::new();
+        let mut resolved = Vec::new();
+        for interpreter in interpreters {
+            let active = options.for_interpreter(conditional, interpreter);
+            if let Some(&abi) = graphs.get(&active.features) {
+                resolved.push((interpreter, abi));
+                continue;
+            }
+            let key = active.features.clone();
+            let slices = self.wheel_graphs(active)?;
+            let abi = has_stable_abi(&slices[0], &HashMap::new(), interpreters)?;
+            if let Some(other) = slices.get(1)
+                && abi != has_stable_abi(other, &HashMap::new(), interpreters)?
+            {
+                bail!(
+                    "universal2 requires the same PyO3 ABI for aarch64 and x86_64; check target-specific Cargo features"
+                );
+            }
+            graphs.insert(key, abi);
+            resolved.push((interpreter, abi));
+        }
+        let Some(&(_, first)) = resolved.first() else {
+            return Ok(());
+        };
+        if graphs.values().all(|&abi| abi == first) {
+            // Preserve the project marker even when no interpreter can use it.
+            binding.stable_abi = first;
+            return Ok(());
+        }
+
+        // The wheel planner builds version-specific wheels below the minimum
+        // and for interpreters without the selected API. Only interpreters
+        // sharing the stable wheel have to agree on its ABI.
+        binding.stable_abi = graphs
+            .values()
+            .copied()
+            .flatten()
+            .filter(|&candidate| {
+                let bridge = BridgeModel::PyO3(PyO3 {
+                    stable_abi: Some(candidate),
+                    ..binding.clone()
+                });
+                let mut covered = resolved
+                    .iter()
+                    .filter(|(python, _)| bridge.is_stable_abi_for_interpreter(*python))
+                    .peekable();
+                covered.peek().is_some() && covered.all(|(_, abi)| *abi == Some(candidate))
+            })
+            // Prefer abi3t when both families are usable, as in has_stable_abi.
+            .max_by_key(|abi| abi.kind == StableAbiKind::Abi3t);
+        Ok(())
+    }
+
     pub fn resolve(cargo_metadata: &'a Metadata, cargo_options: &CargoOptions) -> Result<Self> {
         let mut nodes = current_crate_dependencies(cargo_metadata)?;
         let mut scoped_features = HashMap::new();
         if cargo_metadata.workspace_members.len() > 1
             && BINDINGS_CRATES.iter().any(|name| nodes.contains_key(name))
         {
-            match scoped_dependency_features(cargo_metadata, cargo_options) {
+            match scoped_dependency_features(cargo_metadata, cargo_options, "normal,build,dev") {
                 Ok(scoped) => {
                     for name in BINDINGS_CRATES {
                         let mut scoped_versions =
@@ -552,7 +851,7 @@ impl<'a> CrateDependencies<'a> {
         })
     }
 
-    fn contains(&self, name: &str) -> bool {
+    pub(crate) fn contains(&self, name: &str) -> bool {
         self.nodes.get(name).is_some_and(|nodes| !nodes.is_empty())
     }
 
@@ -639,12 +938,13 @@ fn root_package_spec(root: &cargo_metadata::Package) -> String {
     }
 }
 
-/// Collect the bindings crates in the root package's dependency graph and
+/// Collect the crates in the root package's dependency graph and
 /// their active features as resolved by `cargo tree`, i.e. with features
 /// resolved for the root package only instead of unified across the workspace.
-fn scoped_dependency_features(
+pub(crate) fn scoped_dependency_features(
     cargo_metadata: &Metadata,
     cargo_options: &CargoOptions,
+    edges: &str,
 ) -> Result<HashMap<(String, semver::Version), Vec<String>>> {
     let root_package = cargo_metadata
         .root_package()
@@ -657,14 +957,7 @@ fn scoped_dependency_features(
         .arg("--package")
         .arg(root_package_spec(root_package))
         .args([
-            "--edges",
-            "normal,build,dev",
-            "--prefix",
-            "none",
-            "--format",
-            "{p}|{f}",
-            "--color",
-            "never",
+            "--edges", edges, "--prefix", "none", "--format", "{p}|{f}", "--color", "never",
         ]);
     cmd.args(cargo_options.cargo_tree_args());
     let output = cmd
@@ -703,9 +996,6 @@ fn parse_cargo_tree_output(
         let Some(name) = package_parts.next() else {
             continue;
         };
-        if !BINDINGS_CRATES.contains(&name) {
-            continue;
-        }
         // Key by version so that two versions of the same crate don't get
         // their feature sets unioned into one. A bindings crate line whose
         // version doesn't parse means the `{p}` format changed; erroring makes
@@ -775,10 +1065,10 @@ fn pyo3_features_from_conditional<I: InterpreterAbiInfo>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn synthetic_metadata(
+    pub(crate) fn synthetic_metadata(
         root_targets: serde_json::Value,
         extra_packages: Vec<(&str, &str, Vec<&str>)>,
     ) -> Metadata {
@@ -873,6 +1163,78 @@ mod tests {
         assert_eq!(root_package_spec(root), "path+file:///demo#my-ext@0.1.0");
         root.id.repr = "my-ext 0.1.0 (path+file:///demo)".into();
         assert_eq!(root_package_spec(root), "my-ext@0.1.0");
+    }
+
+    #[test]
+    fn mixed_targets_conditional_abi_covers_only_matching_interpreters() -> Result<()> {
+        use crate::{BuildOptions, BuildOrchestrator};
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        fs_err::create_dir_all(root.join("src/bin"))?;
+        fs_err::write(root.join("src/lib.rs"), "")?;
+        fs_err::write(root.join("src/bin/tool.rs"), "fn main() {}")?;
+        fs_err::write(
+            root.join("Cargo.toml"),
+            r#"
+[package]
+name = "demo"
+version = "0.1.0"
+edition = "2021"
+[lib]
+crate-type = ["cdylib"]
+[dependencies]
+pyo3 = "0.29.0"
+"#,
+        )?;
+        let build = |versions: &[&str], features: &str| {
+            fs_err::write(
+                root.join("pyproject.toml"),
+                format!(
+                    r#"
+[build-system]
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
+[tool.maturin]
+targets = [{{name = "demo", bindings = "pyo3"}}, {{name = "tool", bindings = "bin"}}]
+features = [{features}]
+"#
+                ),
+            )?;
+            // Use bundled sysconfigs rather than requiring these Python versions on the host.
+            let target = if cfg!(windows) {
+                "x86_64-unknown-linux-gnu"
+            } else {
+                "x86_64-pc-windows-msvc"
+            };
+            let mut options = BuildOptions::default();
+            options.cargo.manifest_path = Some(root.join("Cargo.toml"));
+            options.cargo.target = Some(TargetTriple::Regular(target.into()));
+            options.python.interpreter = versions.iter().map(Into::into).collect();
+            options.into_build_context().build()
+        };
+
+        let context = build(
+            &["3.10", "3.12"],
+            "{feature = 'pyo3/abi3-py311', python-version = '>=3.11'}",
+        )?;
+        let tags = BuildOrchestrator::new(&context).tags_from_bridge()?;
+        assert_eq!(tags.len(), 2, "{tags:?}");
+        assert!(tags[0].to_string().starts_with("cp311-abi3-"));
+        assert!(tags[1].to_string().starts_with("cp310-cp310-"));
+
+        // 3.10 and 3.11 share a graph, but only 3.11 would be covered by cp311-abi3.
+        for older in [
+            "",
+            ", {feature = 'pyo3/abi3-py310', python-version = '<3.12'}",
+        ] {
+            let context = build(
+                &["3.10", "3.11", "3.12"],
+                &format!("{{feature = 'pyo3/abi3-py311', python-version = '>=3.12'}}{older}"),
+            )?;
+            assert!(!context.project.wheel_bridge().has_stable_abi());
+        }
+        Ok(())
     }
 
     #[test]

@@ -141,6 +141,23 @@ impl fmt::Display for Platform {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CiTargets {
+    Library,
+    LegacyBin,
+    WithBinaries,
+}
+
+impl CiTargets {
+    fn legacy(bridge: &crate::BridgeModel) -> Self {
+        if bridge.is_bin() {
+            Self::LegacyBin
+        } else {
+            Self::Library
+        }
+    }
+}
+
 /// A fully-resolved target for CI generation
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedTarget {
@@ -263,7 +280,7 @@ impl GenerateCI {
             ..Default::default()
         };
         let ProjectResolver {
-            cargo_metadata,
+            mut cargo_metadata,
             pyproject_toml,
             project_layout,
             cargo_options,
@@ -276,11 +293,33 @@ impl GenerateCI {
             false,
         )?;
         let pyproject = pyproject_toml.as_ref();
-        let bridge = find_bridge(
-            &cargo_metadata,
-            pyproject.and_then(|x| x.bindings()),
-            &cargo_options,
-        )?;
+        let (ci_targets, wheel_bridge) = if pyproject.and_then(|p| p.target_bindings()).is_some() {
+            let deps = crate::bridge::CrateDependencies::resolve_for_project(
+                &mut cargo_metadata,
+                &cargo_options,
+                pyproject,
+                None,
+                true,
+            )?;
+            let (layout, targets) =
+                crate::build_context::resolve_project_targets(&deps, pyproject, None)?;
+            // Standalone binaries restrict platforms without changing the extension's ABI.
+            let ci_targets = if targets.iter().any(|t| t.target.is_bin()) {
+                CiTargets::WithBinaries
+            } else {
+                CiTargets::Library
+            };
+            let bridge =
+                crate::build_context::wheel_bridge(&layout, targets.iter().map(|t| &t.bridge));
+            (ci_targets, bridge.clone())
+        } else {
+            let bridge = find_bridge(
+                &cargo_metadata,
+                pyproject.and_then(|x| x.bindings()),
+                &cargo_options,
+            )?;
+            (CiTargets::legacy(&bridge), bridge)
+        };
         let project_name = pyproject
             .and_then(|project| project.project_name())
             .unwrap_or(&project_layout.extension_name);
@@ -299,12 +338,12 @@ impl GenerateCI {
 
         match self.ci {
             Provider::GitHub => {
-                let resolved = github::resolve_config(self, github_config, &bridge)?;
+                let resolved = github::resolve_config(self, github_config, ci_targets)?;
                 github::generate_github(
                     self,
                     &resolved,
                     project_name,
-                    &bridge,
+                    &wheel_bridge,
                     sdist,
                     min_python_minor,
                 )

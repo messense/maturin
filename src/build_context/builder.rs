@@ -1,3 +1,4 @@
+use super::targets::ResolvedTarget;
 use crate::bridge::{
     CrateDependencies, StableAbiVersion, find_bridge_with_deps, has_windows_import_lib_support,
     upgrade_bridge_stable_abi,
@@ -12,11 +13,10 @@ use crate::python_interpreter::{
 };
 use crate::target::{AuditWheelMode, CompatibilityTag, PlatformTag, is_arch_supported_by_pypi};
 use crate::{
-    ArtifactContext, BridgeModel, BuildContext, PlatformContext, ProjectContext, PyProjectToml,
-    PythonContext, Target,
+    ArtifactContext, Bindings, BridgeModel, BuildContext, PlatformContext, ProjectContext,
+    PyProjectToml, PythonContext, Target,
 };
 use anyhow::{Result, anyhow, bail};
-use cargo_metadata::CrateType;
 use std::collections::HashSet;
 use std::env;
 use std::path::PathBuf;
@@ -120,7 +120,7 @@ impl BuildContextBuilder {
     #[instrument(skip_all)]
     pub fn build(self) -> Result<BuildContext> {
         let Self {
-            build_options,
+            mut build_options,
             strip,
             editable,
             sdist_only,
@@ -140,7 +140,7 @@ impl BuildContextBuilder {
             module_name,
             metadata24,
             mut cargo_options,
-            cargo_metadata,
+            mut cargo_metadata,
             mut merged_pyproject_options,
         } = ProjectResolver::resolve(
             build_options.cargo.manifest_path.clone(),
@@ -151,14 +151,10 @@ impl BuildContextBuilder {
         )?;
         let pyproject = pyproject_toml.as_ref();
 
-        let bindings = build_options.python.bindings.or_else(|| {
-            pyproject.and_then(|x| {
-                if x.bindings().is_some() {
-                    merged_pyproject_options.push("bindings");
-                }
-                x.bindings()
-            })
-        });
+        let cli_bindings = build_options.python.bindings;
+        if cli_bindings.is_none() && pyproject.and_then(PyProjectToml::bindings).is_some() {
+            merged_pyproject_options.push("bindings");
+        }
 
         let cli_overrides_pyproject_features =
             !cargo_options.features.is_empty() && !merged_pyproject_options.features_from_pyproject;
@@ -168,18 +164,41 @@ impl BuildContextBuilder {
             pyproject
         };
 
-        // Detect bridge without conditional pyo3 features — those are
-        // evaluated after interpreter resolution via upgrade_bridge_stable_abi.
-        let crate_deps = CrateDependencies::resolve(&cargo_metadata, &cargo_options)?;
-        let bridge = find_bridge_with_deps(&cargo_metadata, bindings, &crate_deps)?;
+        let (target, universal2) = resolve_target(
+            build_options.cargo.target.clone(),
+            build_options.python.interpreter.first(),
+        )?;
+        let explicit_targets = pyproject.and_then(PyProjectToml::target_bindings);
+        let mut detection_options = cargo_options.clone();
+        if explicit_targets.is_some() && !sdist_only {
+            detection_options.target = Some(if universal2 {
+                TargetTriple::Universal2
+            } else {
+                TargetTriple::Regular(target.target_triple().to_owned())
+            });
+        }
+        let crate_deps = CrateDependencies::resolve_for_project(
+            &mut cargo_metadata,
+            &detection_options,
+            pyproject,
+            cli_bindings,
+            merged_pyproject_options.features_from_pyproject,
+        )?;
+        let (bridge, mut compile_targets) =
+            resolve_project_targets(&crate_deps, pyproject, cli_bindings)?;
 
         // Validated after bridge detection rather than inside `ProjectLayout`
         // so layout resolution stays independent of bindings and both explicit
         // `bindings = "bin"` and auto-detected binary crates share one check.
         // Note: as a result, a `bin` crate with `extension-layout = "in-package"`
         // and no Python package directory reports the missing-package error first.
-        let extension_layout = pyproject.map(|p| p.extension_layout()).unwrap_or_default();
-        validate_extension_layout_for_bridge(&bridge, extension_layout)?;
+        // `-b bin` can filter out the library whose layout is configured here.
+        let filtered_library = cli_bindings == Some(Bindings::Bin)
+            && explicit_targets.is_some_and(|entries| entries.len() > compile_targets.len());
+        if !filtered_library {
+            let extension_layout = pyproject.map(|p| p.extension_layout()).unwrap_or_default();
+            validate_extension_layout_for_bridge(&bridge, extension_layout)?;
+        }
 
         if !bridge.is_bin() && project_layout.extension_name.contains('-') {
             bail!(
@@ -189,38 +208,192 @@ impl BuildContextBuilder {
             );
         }
 
-        let (target, universal2) = resolve_target(
-            build_options.cargo.target.clone(),
-            build_options.python.interpreter.first(),
-        )?;
+        if explicit_targets.is_some() {
+            validate_commands(
+                &compile_targets,
+                &metadata24,
+                project_layout.data.as_deref(),
+                &target,
+            )?;
+        }
 
-        let target_dir = build_options
-            .cargo
-            .target_dir
-            .clone()
-            .unwrap_or_else(|| cargo_metadata.target_directory.clone().into_std_path_buf());
+        let target_dir = build_options.cargo.target_dir.clone().unwrap_or_else(|| {
+            crate_deps
+                .cargo_metadata
+                .target_directory
+                .clone()
+                .into_std_path_buf()
+        });
 
         let wheel_dir = match build_options.output.out {
             Some(ref dir) => dir.clone(),
             None => target_dir.join("wheels"),
         };
 
-        let (interpreter, host_python) = Self::resolve_interpreters(
-            &build_options,
-            sdist_only,
-            &target,
-            &bridge,
-            &metadata24,
-            &cargo_metadata,
-            &crate_deps,
-            pyproject_for_stable_abi,
-        )?;
+        let conditional_features = pyproject_for_stable_abi
+            .and_then(|p| p.maturin())
+            .and_then(|m| m.features.clone())
+            .map(|specs| FeatureSpec::split(specs).1)
+            .unwrap_or_default();
+        let mut bridge = bridge;
+        let mut build_python = None;
+        // A provisional PyO3 binding must not replace the default Python with
+        // an abi3 placeholder or demand a cross sysconfig before we know
+        // whether this interpreter even enables the dependency.
+        if !sdist_only
+            && !conditional_features.is_empty()
+            && compile_targets
+                .iter()
+                .any(|t| t.inferred && t.bridge.is_pyo3())
+            && build_options.python.interpreter.is_empty()
+            && !build_options.python.find_interpreter
+            && env::var_os("PYO3_CONFIG_FILE").is_none()
+            && !(target.cross_compiling() && env::var_os("PYO3_CROSS_LIB_DIR").is_some())
+            && let Some(default) = PythonInterpreter::check_executable(
+                env::var_os("PYO3_PYTHON")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| target.get_python()),
+                &target,
+                &bridge,
+            )?
+        {
+            super::targets::finalize_bindings(
+                &mut compile_targets,
+                crate_deps.cargo_metadata,
+                &detection_options,
+                &conditional_features,
+                std::slice::from_ref(&default),
+            )?;
+            bridge = project_bridge(&compile_targets);
+            if !compile_targets.iter().any(|t| t.bridge.is_pyo3()) {
+                build_python = Some(default);
+            }
+        }
+        let wheel_bridge = super::wheel_bridge(&bridge, compile_targets.iter().map(|t| &t.bridge));
+        // A filtered-out extension can still be built as a dependency of a
+        // standalone binary. Resolve `-i` against the target's sysconfig in
+        // that case, without turning the wheel into an embedding wheel.
+        let build_bridge;
+        let interpreter_bridge = if explicit_targets.is_some()
+            && matches!(wheel_bridge, BridgeModel::Bin(None))
+            && target.cross_compiling()
+            && !build_options.python.interpreter.is_empty()
+        {
+            build_bridge =
+                find_bridge_with_deps(crate_deps.cargo_metadata, Some(Bindings::Bin), &crate_deps)?;
+            &build_bridge
+        } else {
+            wheel_bridge
+        };
+        // Interpreter-independent wheels only need a build interpreter when
+        // there are Python conditions to evaluate. They still produce one wheel.
+        if !sdist_only
+            && explicit_targets.is_some()
+            && !conditional_features.is_empty()
+            && matches!(wheel_bridge, BridgeModel::Bin(None) | BridgeModel::UniFfi)
+            && build_options.python.interpreter.is_empty()
+        {
+            build_options.python.interpreter.push(target.get_python());
+        }
+        let (mut interpreter, host_python) = if let Some(python) = build_python {
+            (vec![python], None)
+        } else {
+            Self::resolve_interpreters(
+                &build_options,
+                sdist_only,
+                &target,
+                interpreter_bridge,
+                &metadata24,
+                &crate_deps,
+                pyproject_for_stable_abi,
+            )?
+        };
 
+        if !sdist_only && explicit_targets.is_some() {
+            let embedding_interpreters = |candidates, embedding: &BridgeModel| {
+                let discover = build_options.python.find_interpreter;
+                let filter = |candidates| {
+                    crate_deps.embedding_interpreters(
+                        &detection_options,
+                        &conditional_features,
+                        candidates,
+                        discover,
+                    )
+                };
+                let compatible = filter(candidates)?;
+                if !compatible.is_empty() {
+                    return Ok(compatible);
+                }
+                // Versioned PyPy or too-old CPython executables can suppress
+                // the generic-name fallback during initial discovery.
+                if discover
+                    && !target.cross_compiling()
+                    && env::var_os("PYO3_CONFIG_FILE").is_none()
+                {
+                    for candidate in crate::python_interpreter::generic_interpreters(
+                        &target,
+                        embedding,
+                        metadata24.requires_python.as_ref(),
+                    ) {
+                        let python = candidate?;
+                        if python.is_prerelease() && !build_options.python.allow_prereleases {
+                            continue;
+                        }
+                        let compatible = filter(vec![python])?;
+                        if !compatible.is_empty() {
+                            return Ok(compatible);
+                        }
+                    }
+                }
+                bail!(
+                    "Embedding Python in a binary requires CPython. No compatible interpreter found; specify one with `-i`."
+                )
+            };
+            // Embedding binaries always set their bindings, so they restrict
+            // the interpreters before libraries infer theirs.
+            if let Some(selected) = compile_targets
+                .iter()
+                .find(|t| matches!(t.bridge, BridgeModel::Bin(Some(_))))
+            {
+                interpreter = embedding_interpreters(interpreter, &selected.bridge)?;
+            }
+            if !conditional_features.is_empty() {
+                super::targets::finalize_bindings(
+                    &mut compile_targets,
+                    crate_deps.cargo_metadata,
+                    &detection_options,
+                    &conditional_features,
+                    &interpreter,
+                )?;
+                bridge = project_bridge(&compile_targets);
+            }
+        }
         // Select the stable ABI after interpreter resolution. This allows
         // combined abi3/abi3t feature sets to choose the one stable ABI family
         // this build can actually produce.
-        let bridge =
-            upgrade_bridge_stable_abi(bridge, &crate_deps, pyproject_for_stable_abi, &interpreter)?;
+        if explicit_targets.is_some()
+            && (universal2 || !conditional_features.is_empty())
+            && let BridgeModel::PyO3(binding) = &mut bridge
+        {
+            crate_deps.select_wheel_abi(
+                binding,
+                &detection_options,
+                &conditional_features,
+                &interpreter,
+            )?;
+        } else {
+            bridge = upgrade_bridge_stable_abi(
+                bridge,
+                &crate_deps,
+                pyproject_for_stable_abi,
+                &interpreter,
+            )?;
+        }
+        for selected in &mut compile_targets {
+            if !selected.bridge.is_bin() {
+                selected.bridge = bridge.clone();
+            }
+        }
         debug!("Resolved bridge model: {:?}", bridge);
         if let Some(stable_abi) = bridge.pyo3().and_then(|p| p.stable_abi.as_ref()) {
             match stable_abi.version {
@@ -270,7 +443,9 @@ impl BuildContextBuilder {
             build_options.platform.zig,
         )?;
 
-        validate_bridge_type(&bridge, &target, &platform_tags)?;
+        for selected in &compile_targets {
+            validate_bridge_type(&selected.bridge, &target, &platform_tags)?;
+        }
 
         // linux tag can not be mixed with manylinux and musllinux tags
         if platform_tags.len() > 1 && platform_tags.iter().any(|tag| !tag.is_portable()) {
@@ -284,24 +459,10 @@ impl BuildContextBuilder {
             );
         }
 
-        let config_targets = pyproject.and_then(|x| x.targets());
-        let compile_targets = select_compile_targets(&cargo_metadata, &bridge, config_targets)?;
-
         let crate_name = cargo_toml.package.name;
         let include_import_lib = pyproject
             .map(|p| p.include_import_lib())
             .unwrap_or_default();
-        let conditional_features = if merged_pyproject_options.features_from_pyproject {
-            pyproject_toml
-                .as_ref()
-                .and_then(|p| p.maturin())
-                .and_then(|m| m.features.clone())
-                .map(|specs| FeatureSpec::split(specs).1)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-
         if cargo_options.profile.is_none() {
             if let Some(default_profile) = default_profile {
                 cargo_options.profile = Some(default_profile);
@@ -328,7 +489,8 @@ impl BuildContextBuilder {
             None
         };
 
-        Ok(BuildContext {
+        let validate_features = explicit_targets.is_some() && !sdist_only;
+        let context = BuildContext {
             project: ProjectContext {
                 bridge,
                 target,
@@ -345,7 +507,7 @@ impl BuildContextBuilder {
                 editable,
                 cargo_options,
                 conditional_features,
-                compile_targets,
+                compile_targets: compile_targets.into_iter().map(Into::into).collect(),
             },
             artifact: ArtifactContext {
                 out: wheel_dir,
@@ -369,22 +531,26 @@ impl BuildContextBuilder {
                 interpreter,
                 host_python,
             },
-        })
+        };
+        // An sdist collects optional dependencies irrespective of the wheel features.
+        if validate_features {
+            super::targets::validate_wheel_features(&context)?;
+        }
+        Ok(context)
     }
 
     /// Resolve Python interpreters for the build.
-    #[allow(clippy::too_many_arguments)]
     fn resolve_interpreters(
         build_options: &BuildOptions,
         sdist_only: bool,
         target: &Target,
         bridge: &BridgeModel,
         metadata24: &Metadata24,
-        cargo_metadata: &cargo_metadata::Metadata,
         crate_deps: &CrateDependencies,
         pyproject_for_stable_abi: Option<&PyProjectToml>,
     ) -> Result<(Vec<PythonInterpreter>, Option<PathBuf>)> {
-        let has_import_lib_support = has_windows_import_lib_support(cargo_metadata, crate_deps)?;
+        let has_import_lib_support =
+            has_windows_import_lib_support(crate_deps.cargo_metadata, crate_deps)?;
         if sdist_only {
             return Ok((Vec::new(), None));
         }
@@ -633,6 +799,93 @@ fn resolve_platform_tags(
     })
 }
 
+fn project_bridge(targets: &[ResolvedTarget]) -> BridgeModel {
+    targets
+        .iter()
+        .find(|t| !t.bridge.is_bin())
+        .map(|t| &t.bridge)
+        .unwrap_or_else(|| {
+            super::wheel_bridge(&BridgeModel::Bin(None), targets.iter().map(|t| &t.bridge))
+        })
+        .clone()
+}
+
+/// Resolve the layout bridge and selected targets before interpreter discovery.
+pub(crate) fn resolve_project_targets(
+    deps: &CrateDependencies,
+    pyproject: Option<&PyProjectToml>,
+    cli: Option<Bindings>,
+) -> Result<(BridgeModel, Vec<ResolvedTarget>)> {
+    let metadata = deps.cargo_metadata;
+    let project = pyproject.and_then(PyProjectToml::bindings);
+    let config = pyproject.and_then(PyProjectToml::targets);
+    if let Some(entries) = pyproject.and_then(PyProjectToml::target_bindings) {
+        let targets = super::targets::resolve_targets(metadata, deps, entries, cli, project)?;
+        return Ok((project_bridge(&targets), targets));
+    }
+    let bridge = find_bridge_with_deps(metadata, cli.or(project), deps)?;
+    let targets = select_compile_targets(metadata, &bridge, config)?
+        .into_iter()
+        .map(|target| ResolvedTarget {
+            target,
+            bridge: bridge.clone(),
+            inferred: false,
+        })
+        .collect();
+    Ok((bridge, targets))
+}
+
+fn validate_commands(
+    targets: &[ResolvedTarget],
+    metadata: &Metadata24,
+    data: Option<&std::path::Path>,
+    platform: &Target,
+) -> Result<()> {
+    let normalize = |name: &str| {
+        if platform.is_windows() {
+            name.to_ascii_lowercase()
+                .trim_end_matches(".exe")
+                .to_owned()
+        } else if platform.is_macos() {
+            name.to_lowercase()
+        } else {
+            name.to_owned()
+        }
+    };
+    let mut commands: HashSet<_> = metadata
+        .scripts
+        .keys()
+        .chain(metadata.gui_scripts.keys())
+        .chain(
+            ["console_scripts", "gui_scripts"]
+                .iter()
+                .filter_map(|&group| metadata.entry_points.get(group))
+                .flat_map(|entries| entries.keys()),
+        )
+        .map(|name| normalize(name))
+        .collect();
+    if let Some(scripts) = data.map(|d| d.join("scripts")).filter(|d| d.is_dir()) {
+        for entry in fs_err::read_dir(scripts)? {
+            commands.insert(normalize(&entry?.file_name().to_string_lossy()));
+        }
+    }
+    for bin in targets.iter().filter(|t| t.bridge.is_bin()) {
+        if platform.is_emscripten() {
+            bail!("Emscripten side modules cannot be installed as executable commands");
+        }
+        if platform.is_wasi() && targets.iter().any(|t| !t.bridge.is_bin()) {
+            bail!("WASI binaries cannot be packaged with an extension module");
+        }
+        if !commands.insert(normalize(&bin.target.name)) {
+            bail!(
+                "Binary `{}` conflicts with another installed command",
+                bin.target.name
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Select Cargo targets to compile, erroring when none match the configured bindings.
 fn select_compile_targets(
     cargo_metadata: &cargo_metadata::Metadata,
@@ -694,15 +947,7 @@ fn filter_cargo_targets(
     }
 
     if let Some(config_targets) = config_targets {
-        targets.retain(|target| {
-            config_targets.iter().any(|config_target| {
-                let name_eq = config_target.name == target.name;
-                match &config_target.kind {
-                    Some(kind) => name_eq && target.crate_types.contains(&CrateType::from(*kind)),
-                    None => name_eq,
-                }
-            })
-        });
+        targets.retain(|target| config_targets.iter().any(|config| config.matches(target)));
         if targets.is_empty() {
             bail!(
                 "No Cargo targets matched by `package.metadata.maturin.targets`, please check your `Cargo.toml`"
@@ -1099,6 +1344,16 @@ mod tests {
         .unwrap()
     }
 
+    fn mixed_metadata() -> cargo_metadata::Metadata {
+        crate::bridge::synthetic_metadata(
+            serde_json::json!([
+                {"name":"ext", "kind":["cdylib"], "crate_types":["cdylib"], "src_path":"src/lib.rs"},
+                {"name":"cli", "kind":["bin"], "crate_types":["bin"], "src_path":"src/main.rs"}
+            ]),
+            vec![],
+        )
+    }
+
     #[test]
     fn legacy_library_selection_ignores_cdylib_examples() {
         let metadata = synthetic_metadata_with_targets(
@@ -1111,6 +1366,80 @@ mod tests {
         let targets = select_compile_targets(&metadata, &BridgeModel::Cffi, None).unwrap();
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].name, "ext");
+    }
+
+    #[test]
+    fn unannotated_mixed_targets_still_filter_the_project_binding() {
+        let metadata = mixed_metadata();
+        let deps = CrateDependencies::resolve(&metadata, &crate::CargoOptions::default()).unwrap();
+        let config = toml::from_str(
+            r#"
+            [build-system]
+            requires = ["maturin"]
+            build-backend = "maturin"
+            [tool.maturin]
+            targets = [{name = "ext"}, {name = "cli"}, {name = "ignored"}]
+        "#,
+        )
+        .unwrap();
+        for (cli, expected) in [(None, "ext"), (Some(Bindings::Bin), "cli")] {
+            let (_, targets) = resolve_project_targets(&deps, Some(&config), cli).unwrap();
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].target.name, expected);
+        }
+    }
+
+    #[test]
+    fn mixed_commands_cannot_shadow_python_scripts_or_target_wasm() {
+        let metadata = mixed_metadata();
+        let deps = CrateDependencies::resolve(&metadata, &crate::CargoOptions::default()).unwrap();
+        let config = toml::from_str(
+            r#"
+            [build-system]
+            requires = ["maturin"]
+            [tool.maturin]
+            targets = [{name = "ext"}, {name = "cli", bindings = "bin"}]
+        "#,
+        )
+        .unwrap();
+        let (_, targets) = resolve_project_targets(&deps, Some(&config), None).unwrap();
+        let mut meta = Metadata24::new("demo".into(), pep440_rs::Version::new([1]));
+        let linux = Target::from_resolved_target_triple("x86_64-unknown-linux-gnu").unwrap();
+        let windows = Target::from_resolved_target_triple("x86_64-pc-windows-msvc").unwrap();
+        let mac = Target::from_resolved_target_triple("aarch64-apple-darwin").unwrap();
+        let wasi = Target::from_resolved_target_triple("wasm32-wasip1").unwrap();
+        let emscripten = Target::from_resolved_target_triple("wasm32-unknown-emscripten").unwrap();
+        meta.gui_scripts
+            .insert("CLI.exe".into(), "demo:main".into());
+        validate_commands(&targets, &meta, None, &mac).unwrap();
+        meta.scripts.insert("CLI".into(), "demo:main".into());
+        assert!(validate_commands(&targets, &meta, None, &mac).is_err());
+        validate_commands(&targets, &meta, None, &linux).unwrap();
+        meta.scripts.clear();
+        assert!(
+            validate_commands(&targets, &meta, None, &windows)
+                .unwrap_err()
+                .to_string()
+                .contains("`cli`")
+        );
+        assert!(
+            validate_commands(&targets, &meta, None, &wasi)
+                .unwrap_err()
+                .to_string()
+                .contains("WASI")
+        );
+        assert!(
+            validate_commands(&targets, &meta, None, &emscripten)
+                .unwrap_err()
+                .to_string()
+                .contains("Emscripten")
+        );
+        let data = tempfile::tempdir().unwrap();
+        fs_err::create_dir(data.path().join("scripts")).unwrap();
+        fs_err::write(data.path().join("scripts/cli"), "").unwrap();
+        assert!(validate_commands(&targets, &meta, Some(data.path()), &linux).is_err());
+        meta.scripts.insert("cli".into(), "demo:main".into());
+        assert!(validate_commands(&targets, &meta, None, &linux).is_err());
     }
 
     #[test]
@@ -1199,7 +1528,7 @@ mod tests {
 
         let unmatched = [CargoTarget {
             name: "missing".to_string(),
-            kind: None,
+            ..Default::default()
         }];
         let err =
             select_compile_targets(&lib_only, &BridgeModel::Cffi, Some(&unmatched)).unwrap_err();

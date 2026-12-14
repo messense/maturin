@@ -159,6 +159,10 @@ struct ImportRef {
 
 fn parse_pe_layout(data: &[u8]) -> Result<PeLayout> {
     let pe = goblin::pe::PE::parse(data).context("Failed to parse PE file")?;
+    pe_layout(&pe)
+}
+
+fn pe_layout(pe: &goblin::pe::PE<'_>) -> Result<PeLayout> {
     let header = &pe.header;
     let opt = header
         .optional_header
@@ -317,6 +321,15 @@ fn parse_imports(data: &[u8], layout: &PeLayout) -> Result<Vec<ImportRef>> {
     }
 
     Ok(imports)
+}
+
+/// Check normal and delay-load import descriptors, not just the symbols
+/// that goblin was able to resolve from the import address table.
+pub(super) fn python_dll(data: &[u8], pe: &goblin::pe::PE<'_>) -> Result<Option<String>> {
+    Ok(parse_imports(data, &pe_layout(pe)?)?
+        .into_iter()
+        .map(|import| import.dll_name)
+        .find(|name| super::windows::is_python_dll(&name.to_ascii_lowercase())))
 }
 
 // -- Section padding utilities --
@@ -1108,6 +1121,16 @@ mod tests {
         assert_eq!(imports.len(), 2);
         assert_eq!(imports[0].dll_name, "kernel32.dll");
         assert_eq!(imports[1].dll_name, "foo.dll");
+    }
+
+    #[test]
+    fn standalone_binary_rejects_python_dll_case_insensitively() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        for runtime in ["PYTHON313t.DLL", "libPython3.9.dll"] {
+            fs::write(tmp.path(), make_test_pe(&["kernel32.dll", runtime])).unwrap();
+            let err = crate::auditwheel::check_standalone_bin(tmp.path()).unwrap_err();
+            assert!(err.to_string().contains(runtime));
+        }
     }
 
     #[test]

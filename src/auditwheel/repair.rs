@@ -25,6 +25,8 @@ use fs_err as fs;
 pub struct AuditedArtifact {
     /// The build artifact.
     pub artifact: BuildArtifact,
+    /// Whether this artifact is an executable rather than an extension module.
+    pub is_bin: bool,
     /// External shared libraries this artifact depends on that must be
     /// bundled into the wheel.
     pub external_libs: Vec<lddtree::Library>,
@@ -128,6 +130,30 @@ impl AuditResult {
     }
 }
 
+/// Wheel-internal paths for a single repair pass over all artifacts.
+#[derive(Debug)]
+pub struct RepairPaths<'a> {
+    /// Shared graft directory, or the wheel root for top-level Windows extensions.
+    pub libs_dir: &'a Path,
+    /// Directory containing the extension module.
+    pub extension_dir: &'a Path,
+    /// Directory containing executables launched through a shim.
+    pub scripts_dir: &'a Path,
+}
+
+impl RepairPaths<'_> {
+    /// Only binaries that need grafted libraries are patched, and those are
+    /// installed in platlib alongside the graft directory, not in `.data`.
+    pub fn relative_libs_dir(&self, artifact: &AuditedArtifact) -> Result<PathBuf> {
+        let from = if artifact.is_bin {
+            self.scripts_dir
+        } else {
+            self.extension_dir
+        };
+        super::audit::relpath(self.libs_dir, from)
+    }
+}
+
 /// What kind of in-place patching `WheelRepairer::patch` is being asked to
 /// perform.
 ///
@@ -151,13 +177,8 @@ pub enum PatchKind<'a> {
         /// Libraries staged into a temporary directory ready to be added
         /// to the wheel and referenced from the patched artifacts.
         grafted: &'a [GraftedLib],
-        /// Wheel-internal directory where the grafted libraries will live
-        /// (e.g. `mypkg.libs/` on Linux/Windows, `mypkg.dylibs/` on macOS).
-        libs_dir: &'a Path,
-        /// Wheel-internal directory the artifact resides in. Used to
-        /// compute a relative RPATH / `@loader_path` from the artifact to
-        /// `libs_dir`.
-        artifact_dir: &'a Path,
+        /// Compute the relative RPATH / `@loader_path` per artifact.
+        paths: RepairPaths<'a>,
     },
     /// Editable-install patching: extend the artifact's RPATH with the
     /// cargo target directories captured in `BuildArtifact::linked_paths`.
@@ -509,6 +530,7 @@ mod tests {
 
     fn audited_with_lib(name: &str, source: &Path) -> AuditedArtifact {
         AuditedArtifact {
+            is_bin: false,
             artifact: BuildArtifact {
                 path: source.with_extension("artifact"),
                 import_lib_path: None,

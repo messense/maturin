@@ -1,8 +1,10 @@
-use super::{compile_targets, ensure_target_maturin_dir, missing_cdylib_error};
+use super::{
+    compile_targets, ensure_target_maturin_dir, isolated_target_dir, missing_cdylib_error,
+};
 use crate::artifact::{BuildArtifact, CargoOutputState, ThinArtifact};
 use crate::compile::CompileResult;
 use crate::pgo::PgoPhase;
-use crate::{BuildContext, PythonInterpreter, Target};
+use crate::{BuildContext, CompileTarget, PythonInterpreter, Target};
 use anyhow::{Context, Result, anyhow};
 use cargo_metadata::CrateType;
 use fat_macho::FatWriter;
@@ -13,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 pub(super) fn compile_universal2(
     context: &BuildContext,
     python_interpreter: Option<&PythonInterpreter>,
-    targets: &[cargo_metadata::Target],
+    targets: &[CompileTarget],
     pgo_phase: Option<&PgoPhase>,
 ) -> Result<CompileResult> {
     let mut aarch64_context = context.clone();
@@ -28,16 +30,17 @@ pub(super) fn compile_universal2(
         .context("Failed to build a x86_64 library through cargo")?;
 
     let mut universal_artifacts = Vec::with_capacity(targets.len());
-    let build_type = if context.project.bridge().is_bin() {
-        CrateType::Bin
-    } else {
-        CrateType::CDyLib
-    };
-    for (aarch64_artifact, x86_64_artifact) in aarch64_result
+    for ((aarch64_artifact, x86_64_artifact), selected) in aarch64_result
         .artifacts
         .iter()
         .zip(&x86_64_result.artifacts)
+        .zip(targets)
     {
+        let build_type = if selected.target.is_bin() {
+            CrateType::Bin
+        } else {
+            CrateType::CDyLib
+        };
         let aarch64_artifact = aarch64_artifact.get(&build_type).cloned().ok_or_else(|| {
             if build_type == CrateType::CDyLib {
                 missing_cdylib_error(Some("aarch64"))
@@ -55,15 +58,17 @@ pub(super) fn compile_universal2(
         // Create a universal2 dylib without clobbering either thin binary.
         // Only strip `aarch64-apple-darwin` within `target_dir` so an ancestor
         // directory sharing that name is never stripped.
+        let isolated = isolated_target_dir(context, selected);
+        let target_dir = isolated.as_ref().unwrap_or(&context.project.target_dir);
         let mut output_path = aarch64_artifact
             .path
-            .strip_prefix(&context.project.target_dir)
+            .strip_prefix(target_dir)
             .ok()
             .and_then(|rel| {
                 let mut comps = rel.components();
                 match comps.next() {
                     Some(std::path::Component::Normal(s)) if s == "aarch64-apple-darwin" => {
-                        Some(context.project.target_dir.join(comps.as_path()))
+                        Some(target_dir.join(comps.as_path()))
                     }
                     _ => None,
                 }
@@ -74,7 +79,7 @@ pub(super) fn compile_universal2(
                 .path
                 .file_name()
                 .context("aarch64 artifact path has no file name")?;
-            output_path = ensure_target_maturin_dir(&context.project.target_dir)?
+            output_path = ensure_target_maturin_dir(target_dir)?
                 .join("universal2")
                 .join(file_name);
         }
@@ -132,7 +137,7 @@ pub(super) fn compile_universal2(
             thin_artifacts,
             staging: CargoOutputState::NotStaged,
         };
-        result.insert(build_type.clone(), universal_artifact);
+        result.insert(build_type, universal_artifact);
         universal_artifacts.push(result);
     }
     // Note: we use x86_64 OUT_DIR paths for universal2 builds.

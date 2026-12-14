@@ -113,7 +113,31 @@ specify `bin` explicitly via either command line with `-b bin` or in `pyproject.
 
 ### Both binary and library?
 
-Shipping both a binary and library would double the size of your wheel. Consider instead exposing a CLI function in the library and using a Python entrypoint:
+Use [per-target bindings](./config.md#targets) to install a native CLI and an
+importable extension from one wheel. A standalone binary (`bindings = "bin"`)
+doesn't narrow the extension's Python compatibility, so an `abi3` extension
+can still ship in an `abi3` wheel. Maturin installs the executable directly
+unless wheel repair needs a Python launcher to locate bundled shared libraries.
+
+If a binary embeds Python, set its `bindings` to `pyo3` or `pyo3-ffi`.
+Maturin builds one wheel per CPython interpreter even if the extension uses the
+stable ABI. PyO3 cannot embed PyPy or GraalPy, so `--find-interpreter` skips
+them. Use a recent PyO3 release without the `extension-module` Cargo feature so
+that maturin can enable extension linking for the library alone. Maturin
+compiles embedding binaries in a separate Cargo build directory, so a clean
+build compiles their dependencies a second time.
+
+An embedding executable loads the Python shared library when it starts, and
+maturin doesn't bundle it. The executable starts only if the system's dynamic
+loader finds that library. That works for most system and framework Pythons.
+Python builds installed by uv, pyenv, or conda keep the library in their own
+`lib` directory (`sysconfig.get_config_var("LIBDIR")`), so users must add it to
+`LD_LIBRARY_PATH` on Linux or `DYLD_LIBRARY_PATH` on macOS. On Windows, the
+directory containing `python3XY.dll` must be on `PATH`.
+
+Separate binaries and libraries can duplicate Rust dependencies. To keep the
+wheel smaller when Python startup time is acceptable, expose a CLI function in
+the library and use a Python entry point instead:
 
 ```rust
 #[pyfunction]

@@ -173,22 +173,48 @@ See [Data](./project_layout.md#data) for the expected subdirectory layout.
 
 #### `targets`
 
-`targets` filters which Cargo compile targets maturin builds when a crate
-exposes several candidates (for example multiple `cdylib` or `bin` targets).
-It is **not** the same as `[tool.maturin.target.<triple>]`, which configures
-per-architecture options such as the macOS deployment target.
+`targets` selects Cargo targets from the root package. It differs from
+`[tool.maturin.target.<triple>]`, which configures per-architecture options.
+If no entry sets `bindings`, the list filters the project binding as before:
+maturin builds either a library or binaries, even if the list contains both.
+
+Set `bindings` on at least one entry to package all listed targets together.
+Older versions ignore per-target bindings, so set a minimum backend version:
 
 ```toml
+[build-system]
+requires = ["maturin>=1.17,<2"]
+build-backend = "maturin"
+
 [tool.maturin]
-# Only build these Cargo targets (name must match Cargo.toml)
 targets = [
-  { name = "my_extension", kind = "cdylib" },
-  { name = "my_cli", kind = "bin" },
+  { name = "my_extension", kind = "cdylib", bindings = "pyo3" },
+  { name = "my_cli", kind = "bin", bindings = "bin" },
 ]
 ```
 
-`name` is required. `kind` is optional; when set it must match one of
-`bin`, `cdylib`, `dylib`, `lib`, `rlib`, or `staticlib`.
+Each `name` must match a Cargo target. Use `kind` to distinguish a library and
+binary with the same name. It must match a declared crate type (`bin`, `cdylib`,
+`dylib`, `lib`, `rlib`, or `staticlib`). Maturin builds the library as a `cdylib`.
+Enable each target's `required-features` in the shared Cargo feature selection.
+For standalone binary and UniFFI wheels, maturin evaluates Python conditions
+using `-i` or the default build interpreter. The wheel still uses `py3-none`.
+
+| Cargo target | `bindings` | If omitted |
+|---|---|---|
+| Library | `pyo3`, `pyo3-ffi`, `cffi`, `uniffi` | Project binding, then library autodetection |
+| Binary | `bin` for a standalone executable, `pyo3` or `pyo3-ffi` for an executable embedding Python | Standalone, unless the package depends on PyO3 or PyO3 FFI, which makes `bindings` required |
+
+If conditional features change a library's inferred binding across interpreters,
+set its binding explicitly or run a separate build with `-i` for each version.
+
+With per-target bindings, `-b bin` selects just the listed binaries and keeps
+their individual bindings. Other `-b` values override the library binding and
+keep the binaries. Project-level `bindings = "bin"` requires a binary-only list.
+Use distinct names for binaries and Python script entry points. WASI binaries
+cannot share a wheel with an extension. Emscripten supports only extensions.
+See [Both binary and library?](./bindings.md#both-binary-and-library)
+for wheel compatibility and startup behavior.
 
 #### `pgo-command`
 

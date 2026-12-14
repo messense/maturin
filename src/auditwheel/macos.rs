@@ -6,9 +6,11 @@
 //! Uses `arwen` for Mach-O install name / rpath manipulation and
 //! pure-Rust signing helpers from `macos_sign` for both thin and fat binaries.
 
-use super::audit::{get_sysroot_path, relpath};
+use super::audit::{
+    PythonLinkage, get_sysroot_path, is_macos_libpython as is_libpython, standalone_python_error,
+};
 use super::macos_sign::ad_hoc_sign;
-use super::repair::{AuditResult, AuditedArtifact, PatchKind, WheelRepairer, leaf_filename};
+use super::repair::{AuditResult, AuditedArtifact, PatchKind, WheelRepairer};
 use crate::artifact::BuildArtifact;
 use crate::target::Target;
 use anyhow::{Context, Result, bail};
@@ -27,6 +29,8 @@ use std::path::{Path, PathBuf};
 pub struct MacOSRepairer {
     /// The build target, used to determine the sysroot for cross-compilation.
     pub target: Target,
+    /// Whether this artifact may depend on the Python runtime.
+    pub python_linkage: PythonLinkage,
 }
 
 impl WheelRepairer for MacOSRepairer {
@@ -44,7 +48,7 @@ impl WheelRepairer for MacOSRepairer {
 
             for thin in &artifact.thin_artifacts {
                 let ld_paths: Vec<PathBuf> = thin.linked_paths.iter().map(PathBuf::from).collect();
-                let libs = find_external_libs(&thin.path, ld_paths, &sysroot)?;
+                let libs = find_external_libs(&thin.path, ld_paths, &sysroot, self.python_linkage)?;
                 for lib in libs {
                     if let Some(ref realpath) = lib.realpath {
                         // Track which architectures require this library.
@@ -90,18 +94,15 @@ impl WheelRepairer for MacOSRepairer {
         } else {
             // Single-arch build: analyze the artifact directly.
             let ld_paths: Vec<PathBuf> = artifact.linked_paths.iter().map(PathBuf::from).collect();
-            let ext_libs = find_external_libs(&artifact.path, ld_paths, &sysroot)?;
+            let ext_libs =
+                find_external_libs(&artifact.path, ld_paths, &sysroot, self.python_linkage)?;
             Ok(AuditResult::new(ext_libs))
         }
     }
 
     fn patch(&self, artifacts: &[AuditedArtifact], kind: &PatchKind<'_>) -> Result<()> {
-        let (grafted, libs_dir, artifact_dir) = match kind {
-            PatchKind::Repair {
-                grafted,
-                libs_dir,
-                artifact_dir,
-            } => (*grafted, *libs_dir, *artifact_dir),
+        let (grafted, paths) = match kind {
+            PatchKind::Repair { grafted, paths } => (*grafted, paths),
             // macOS has no editable-mode patching today; the default
             // `patch_required` returns all-false for `Editable` so this
             // arm is unreachable in practice, but we still degrade
@@ -135,7 +136,8 @@ impl WheelRepairer for MacOSRepairer {
             // silently loading a different version of the library from the
             // system. All actual consumers are rewritten to use
             // `@loader_path`-relative references.
-            let new_install_id = format!("/DLC/{}/{}", libs_dir.to_slash_lossy(), lib.new_name);
+            let new_install_id =
+                format!("/DLC/{}/{}", paths.libs_dir.to_slash_lossy(), lib.new_name);
 
             // Collect rpaths to remove (absolute rpaths only).
             let rpaths_to_remove: Vec<&str> = lib
@@ -190,8 +192,12 @@ impl WheelRepairer for MacOSRepairer {
         // searches `LC_LOAD_DYLIB` for the exact `old` string and
         // silently no-ops on `DylibNameMissing`); add a regression
         // fixture before bumping `lddtree` past 0.5.x if so.
-        let rel = relpath(libs_dir, artifact_dir)?;
         for audited in artifacts {
+            if audited.external_libs.is_empty() {
+                continue;
+            }
+            let rel = paths.relative_libs_dir(audited)?;
+            let rel_slash = rel.to_slash_lossy();
             let artifact_deps: HashSet<&str> = audited
                 .external_libs
                 .iter()
@@ -201,7 +207,6 @@ impl WheelRepairer for MacOSRepairer {
                 .iter()
                 .filter(|(old, _)| artifact_deps.contains(**old))
                 .map(|(old, new)| {
-                    let rel_slash = rel.to_slash_lossy();
                     let relative = if rel_slash.is_empty() {
                         format!("@loader_path/{new}")
                     } else {
@@ -312,37 +317,6 @@ fn is_system_library(path: &Path, sysroot: &Path) -> bool {
     s.starts_with("/usr/lib/") || s.starts_with("/System/")
 }
 
-/// Check if a library name refers to libpython, the PyPy runtime, or Python.framework,
-/// which should never be bundled.
-///
-/// This catches both:
-/// - Traditional libpython: `/usr/local/lib/libpython3.12.dylib`, `@rpath/libpython3.10.dylib`
-/// - Python framework: `/Library/Frameworks/Python.framework/Versions/3.14/Python`
-/// - Free-threaded Python framework: `/Library/Frameworks/PythonT.framework/Versions/3.14/PythonT`
-fn is_libpython(name: &str) -> bool {
-    // Check for Python.framework or PythonT.framework (macOS framework-style Python)
-    // PythonT.framework is used by free-threaded Python builds (e.g., Python 3.13t, 3.14t)
-    // Use path-component matching to avoid false positives on paths that merely
-    // contain the substring (e.g., `/tmp/not-Python.framework-related/libfoo.dylib`).
-    if Path::new(name).components().any(|c| {
-        matches!(
-            c.as_os_str().to_str(),
-            Some("Python.framework" | "PythonT.framework")
-        )
-    }) {
-        return true;
-    }
-    // Check for traditional libpython dylib (e.g. libpython3.12.dylib, libpython3.13t.dylib, libpython3.dylib)
-    let leaf = leaf_filename(name);
-    if let Some(rest) = leaf.strip_prefix("libpython3") {
-        return rest.starts_with('.') || rest.starts_with("t.") || rest.starts_with("d.");
-    }
-    static PYPY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"^libpypy3(?:\.\d+)?-c(?:\.\d+)*\.dylib$").unwrap()
-    });
-    PYPY.is_match(leaf)
-}
-
 /// Decide whether a dependency should be bundled or ignored.
 ///
 /// Unlike Linux, unresolved non-system Mach-O dependencies must fail the repair
@@ -370,9 +344,10 @@ fn should_bundle_library(lib: &Library, sysroot: &Path) -> Result<bool> {
 /// not be bundled either unless something else we *are* bundling also
 /// needs it).
 fn find_external_libs(
-    artifact: impl AsRef<Path>,
+    artifact: &Path,
     mut ld_paths: Vec<PathBuf>,
     sysroot: &Path,
+    python_linkage: PythonLinkage,
 ) -> Result<Vec<Library>> {
     // When analyzing on a macOS host with a non-root `SDKROOT` (e.g. cross-compiling
     // x86_64 on arm64), `lddtree::DependencyAnalyzer::new(sysroot)` rewrites its default
@@ -392,54 +367,47 @@ fn find_external_libs(
         analyzer.library_paths(ld_paths)
     };
     let deps = analyzer
-        .analyze(artifact.as_ref())
+        .analyze(artifact)
         .context("Failed to analyze Mach-O dependencies")?;
 
-    // Determine which libraries should be skipped.
-    let skipped: HashSet<&str> = deps
-        .libraries
-        .iter()
-        .filter(|(_, lib)| is_system_library(&lib.path, sysroot) || is_libpython(&lib.name))
-        .map(|(name, _)| name.as_str())
-        .collect();
-
-    let reachable = reachable_libs(&deps.needed, &deps.libraries, &skipped);
-
-    let mut ext_libs = Vec::new();
-    for (name, lib) in &deps.libraries {
-        if reachable.contains(name.as_str()) && should_bundle_library(lib, sysroot)? {
-            ext_libs.push(lib.clone());
-        }
-    }
-    Ok(ext_libs)
+    let standalone_bin = (python_linkage == PythonLinkage::StandaloneBin).then_some(artifact);
+    let reachable = reachable_libs(&deps.needed, &deps.libraries, sysroot, standalone_bin)?;
+    Ok(reachable
+        .into_iter()
+        .map(|name| deps.libraries[name].clone())
+        .collect())
 }
 
-/// BFS walk from `roots`, following `needed` edges in `libraries`, skipping
-/// any node in `skipped`. Returns the set of reachable library names.
+/// Follow imports only through libraries that will be bundled, checking for
+/// Python before excluding runtime libraries from the bundle.
 fn reachable_libs<'a>(
     roots: &'a [String],
     libraries: &'a HashMap<String, Library>,
-    skipped: &HashSet<&str>,
-) -> HashSet<&'a str> {
+    sysroot: &Path,
+    standalone_bin: Option<&Path>,
+) -> Result<HashSet<&'a str>> {
     let mut reachable = HashSet::new();
-    let mut queue: VecDeque<&str> = roots
-        .iter()
-        .filter(|n| !skipped.contains(n.as_str()))
-        .map(String::as_str)
-        .collect();
-    while let Some(name) = queue.pop_front() {
-        if !reachable.insert(name) {
+    let mut queue: VecDeque<_> = roots.iter().map(|name| (name.as_str(), None)).collect();
+    while let Some((name, via)) = queue.pop_front() {
+        if let Some(path) = standalone_bin
+            && is_libpython(name)
+        {
+            return Err(standalone_python_error(path, name, via));
+        }
+        let Some(lib) = libraries.get(name) else {
+            continue;
+        };
+        if reachable.contains(name) || !should_bundle_library(lib, sysroot)? {
             continue;
         }
-        if let Some(lib) = libraries.get(name) {
-            for needed in &lib.needed {
-                if !skipped.contains(needed.as_str()) && !reachable.contains(needed.as_str()) {
-                    queue.push_back(needed);
-                }
-            }
-        }
+        reachable.insert(name);
+        queue.extend(
+            lib.needed
+                .iter()
+                .map(|needed| (needed.as_str(), Some(name))),
+        );
     }
-    reachable
+    Ok(reachable)
 }
 
 /// Batch Mach-O patching: apply changes in-memory, re-parsing between operations
@@ -654,10 +622,8 @@ mod tests {
             "libfoo.dylib".to_string(),
             "/Library/Frameworks/Python.framework/Versions/3.14/Python".to_string(),
         ];
-        let skipped: HashSet<&str> =
-            ["/Library/Frameworks/Python.framework/Versions/3.14/Python"].into();
 
-        let reachable = reachable_libs(&roots, &libraries, &skipped);
+        let reachable = reachable_libs(&roots, &libraries, Path::new("/"), None).unwrap();
         assert!(reachable.contains("libfoo.dylib"));
         assert!(!reachable.contains("libintl.8.dylib"));
         assert!(!reachable.contains("/Library/Frameworks/Python.framework/Versions/3.14/Python"));
@@ -686,10 +652,8 @@ mod tests {
             "libfoo.dylib".to_string(),
             "/Library/Frameworks/Python.framework/Versions/3.14/Python".to_string(),
         ];
-        let skipped: HashSet<&str> =
-            ["/Library/Frameworks/Python.framework/Versions/3.14/Python"].into();
 
-        let reachable = reachable_libs(&roots, &libraries, &skipped);
+        let reachable = reachable_libs(&roots, &libraries, Path::new("/"), None).unwrap();
         assert!(reachable.contains("libfoo.dylib"));
         assert!(reachable.contains("libintl.8.dylib"));
     }
@@ -706,9 +670,8 @@ mod tests {
             lib_with_needed("libC.dylib", "/usr/local/lib/libC.dylib", &[]),
         ]);
         let roots = vec!["libA.dylib".to_string()];
-        let skipped = HashSet::new();
 
-        let reachable = reachable_libs(&roots, &libraries, &skipped);
+        let reachable = reachable_libs(&roots, &libraries, Path::new("/"), None).unwrap();
         assert!(reachable.contains("libA.dylib"));
         assert!(reachable.contains("libB.dylib"));
         assert!(reachable.contains("libC.dylib"));
@@ -718,8 +681,8 @@ mod tests {
     fn skipped_mid_chain_blocks_descendants() {
         // Graph: binary -> [libA]
         //        libA -> [libSkip]
-        //        libSkip -> [libC]
-        // libC should NOT be reachable because libSkip blocks the path.
+        //        libSkip -> [libC, libpython]
+        // Don't bundle libC or reject Python behind a skipped system library.
         let libraries = make_graph(vec![
             lib_with_needed(
                 "libA.dylib",
@@ -729,14 +692,14 @@ mod tests {
             lib_with_needed(
                 "/usr/lib/libSkip.dylib",
                 "/usr/lib/libSkip.dylib",
-                &["libC.dylib"],
+                &["libC.dylib", "libpython3.13.dylib"],
             ),
             lib_with_needed("libC.dylib", "/usr/local/lib/libC.dylib", &[]),
         ]);
         let roots = vec!["libA.dylib".to_string()];
-        let skipped: HashSet<&str> = ["/usr/lib/libSkip.dylib"].into();
 
-        let reachable = reachable_libs(&roots, &libraries, &skipped);
+        let reachable =
+            reachable_libs(&roots, &libraries, Path::new("/"), Some(Path::new("tool"))).unwrap();
         assert!(reachable.contains("libA.dylib"));
         assert!(!reachable.contains("/usr/lib/libSkip.dylib"));
         assert!(!reachable.contains("libC.dylib"));
@@ -801,6 +764,55 @@ mod tests {
             let mut output = Vec::new();
             writer.write_to(&mut output).unwrap();
             output
+        }
+
+        fn x86_64_macho_importing(name: &str) -> Vec<u8> {
+            let mut thin = minimal_x86_64_macho();
+            let cmdsize = (24 + name.len() + 1).next_multiple_of(8) as u32;
+            thin[16..20].copy_from_slice(&1u32.to_le_bytes()); // ncmds
+            thin[20..24].copy_from_slice(&cmdsize.to_le_bytes());
+            // LC_LOAD_DYLIB with the install name following the command.
+            for field in [0x0c, cmdsize, 24, 0, 0, 0] {
+                thin.extend_from_slice(&field.to_le_bytes());
+            }
+            thin.extend_from_slice(name.as_bytes());
+            thin.resize(32 + cmdsize as usize, 0);
+            thin
+        }
+
+        #[rstest::rstest]
+        #[case("@loader_path/libpython3.99.dylib")]
+        #[case("@loader_path/libpypy3.11-c.dylib")]
+        fn transitive_python_linkage(#[case] runtime: &str) {
+            let dir = tempfile::tempdir().unwrap();
+            let tool = dir.path().join("tool");
+            let helper = dir.path().join("libhelper.dylib");
+            let import = "@loader_path/libhelper.dylib";
+            fs_err::write(&tool, x86_64_macho_importing(import)).unwrap();
+            fs_err::write(helper, x86_64_macho_importing(runtime)).unwrap();
+            crate::auditwheel::check_standalone_bin(&tool).unwrap();
+            let audit = |linkage| find_external_libs(&tool, vec![], Path::new("/"), linkage);
+            let err = audit(PythonLinkage::StandaloneBin).unwrap_err().to_string();
+            assert!(err.contains(&tool.display().to_string()), "{err}");
+            assert!(err.contains(import), "{err}");
+            assert!(err.contains(runtime), "{err}");
+
+            for linkage in [PythonLinkage::Allowed, PythonLinkage::Library] {
+                let libs = audit(linkage).unwrap();
+                assert_eq!(libs.len(), 1);
+                assert_eq!(libs[0].name, import);
+            }
+        }
+
+        #[rstest::rstest]
+        #[case("@rpath/libpython3.13.dylib")]
+        #[case("@rpath/libpypy3.11-c.dylib")]
+        fn standalone_binary_rejects_python_in_one_universal_slice(#[case] runtime: &str) {
+            let thin = x86_64_macho_importing(runtime);
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            fs_err::write(tmp.path(), create_fat_binary(minimal_arm64_macho(), thin)).unwrap();
+            let err = crate::auditwheel::check_standalone_bin(tmp.path()).unwrap_err();
+            assert!(err.to_string().contains(runtime));
         }
 
         #[test]

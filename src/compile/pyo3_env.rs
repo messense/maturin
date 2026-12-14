@@ -1,6 +1,6 @@
 use super::ensure_target_maturin_dir;
 use crate::target::rustc_macosx_target_version;
-use crate::{BridgeModel, BuildContext, PythonInterpreter, Target};
+use crate::{BridgeModel, BuildContext, PythonInterpreter};
 use anyhow::{Context, Result};
 use fs_err as fs;
 use normpath::PathExt;
@@ -55,9 +55,10 @@ pub(super) fn configure_pyo3_env(
     context: &BuildContext,
     python_interpreter: Option<&PythonInterpreter>,
     bridge_model: &BridgeModel,
-    target: &Target,
-    target_triple: &str,
+    user_config: Option<&std::path::Path>,
 ) -> Result<()> {
+    let target = &context.project.target;
+    let target_triple = target.target_triple();
     let pyo3_ver = pyo3_version(bridge_model);
     let stable_abi = python_interpreter.and_then(|i| bridge_model.stable_abi_for_interpreter(i));
     let use_target_abi = pyo3_ver >= PYO3_TARGET_ABI_PARAMETER_VERSION;
@@ -107,23 +108,63 @@ pub(super) fn configure_pyo3_env(
             build_command.env("PYTHON_SYS_EXECUTABLE", host_python);
         }
 
-        if should_generate_pyo3_config(
-            target.cross_compiling(),
-            bridge_model,
-            interpreter,
-            user_pyo3_config_file(),
-        ) {
-            let pyo3_config =
-                interpreter.pyo3_config_file_with_platform(target, stable_abi, use_target_abi);
+        let embedding = matches!(bridge_model, BridgeModel::Bin(Some(_)))
+            && matches!(context.project.wheel_bridge(), BridgeModel::Bin(Some(_)))
+            && context.project.has_target_bindings();
+        let has_lib_name = |config: &str| {
+            config
+                .lines()
+                .any(|line| line.trim_start().starts_with("lib_name="))
+        };
+        // Native PyO3 discovery would select python3.dll when the extension
+        // enables abi3. An embedding executable needs the versioned DLL.
+        let config = if let Some(path) = user_config.filter(|_| embedding) {
+            let contents = fs::read_to_string(path)?;
+            // Never modify the supplied file or override an explicit library.
+            (!has_lib_name(&contents)).then_some(contents)
+        } else if (embedding && target.is_windows())
+            || should_generate_pyo3_config(
+                target.cross_compiling(),
+                bridge_model,
+                interpreter,
+                user_config.is_some(),
+            )
+        {
+            Some(interpreter.pyo3_config_file_with_platform(target, stable_abi, use_target_abi))
+        } else {
+            None
+        };
+        if let Some(mut pyo3_config) = config {
+            // PyO3 reapplies Cargo's abi3 minimum before deriving the library
+            // name from a config file. Embedding must link the actual runtime.
+            if embedding && !has_lib_name(&pyo3_config) {
+                let (major, minor) = (interpreter.major, interpreter.minor);
+                let flags = &interpreter.abiflags;
+                let name = if target.is_windows() {
+                    let threading = if interpreter.gil_disabled { "t" } else { "" };
+                    let debug = if flags.contains('d') { "_d" } else { "" };
+                    format!("python{major}{minor}{threading}{debug}")
+                } else {
+                    format!("python{major}.{minor}{flags}")
+                };
+                if !pyo3_config.ends_with('\n') {
+                    pyo3_config.push('\n');
+                }
+                pyo3_config.push_str(&format!("lib_name={name}"));
+            }
             let maturin_target_dir = ensure_target_maturin_dir(&context.project.target_dir)?;
             let config_file = maturin_target_dir.join(format!(
                 "pyo3-config-{}-{}.{}{}.txt",
                 target_triple,
                 interpreter.major,
                 interpreter.minor,
-                stable_abi
-                    .map(|stable_abi| format!("-{}", stable_abi.kind))
-                    .unwrap_or_default()
+                if embedding {
+                    format!("{}-embed", interpreter.abiflags)
+                } else {
+                    stable_abi
+                        .map(|abi| format!("-{}", abi.kind))
+                        .unwrap_or_default()
+                }
             ));
             // We don't want to rewrite the file every time as that will make cargo
             // trigger a rebuild of the project every time
