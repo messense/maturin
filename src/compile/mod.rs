@@ -263,15 +263,19 @@ fn cargo_build_command_with_config(
 
     // Cargo still builds normal PyO3 dependencies for `--bin`. A host-only
     // dependency must not put build scripts into extension-module mode.
+    // Standalone binaries, and CFFI or UniFFI libraries that Python loads,
+    // build PyO3 like an extension module so they don't link libpython.
     let project = &context.project;
-    let standalone =
-        matches!(bridge_model, BridgeModel::Bin(None)) && project.has_target_bindings();
+    let without_libpython = matches!(
+        bridge_model,
+        BridgeModel::Bin(None) | BridgeModel::Cffi | BridgeModel::UniFfi
+    ) && project.has_target_bindings();
     let dependency;
     let pyo3_bridge = if bridge_model.is_pyo3() {
         bridge_model
     } else if project.bridge().is_pyo3() {
         project.bridge()
-    } else if standalone
+    } else if without_libpython
         && !project.wheel_bridge().is_pyo3()
         && project
             .cargo_metadata
@@ -279,8 +283,9 @@ fn cargo_build_command_with_config(
             .iter()
             .any(|p| p.name == "pyo3-ffi" || p.name == "pyo3")
     {
-        // With `-b bin` no selected bridge describes the companion cdylib.
-        // Inspect the active wheel features for this architecture only.
+        // No selected bridge describes the PyO3 dependency, as with the
+        // companion cdylib under `-b bin`. Inspect the active wheel features
+        // for this architecture only.
         let mut options = context.cargo_options_for(python_interpreter);
         options.target = Some(crate::TargetTriple::Regular(target_triple.to_owned()));
         let features = crate::bridge::scoped_dependency_features(
@@ -301,8 +306,8 @@ fn cargo_build_command_with_config(
     } else {
         project.wheel_bridge()
     };
-    let standalone_with_pyo3 = standalone && pyo3_bridge.is_pyo3();
-    if standalone_with_pyo3 && target.is_macos() {
+    let pyo3_without_libpython = without_libpython && pyo3_bridge.is_pyo3();
+    if pyo3_without_libpython && target.is_macos() {
         linker::configure_macos_pyo3_linker_args(&mut rustflags);
     }
 
@@ -312,7 +317,7 @@ fn cargo_build_command_with_config(
     build_command
         .env_remove("MATURIN_PEP517_METADATA_DIR")
         .env_remove("MATURIN_PEP517_RESULT_FILE");
-    if standalone_with_pyo3 {
+    if pyo3_without_libpython {
         build_command.env("PYO3_BUILD_EXTENSION_MODULE", "1");
     } else if bridge_model.is_bin() {
         build_command.env_remove("PYO3_BUILD_EXTENSION_MODULE");
@@ -322,7 +327,7 @@ fn cargo_build_command_with_config(
         build_command.env("CARGO_ENCODED_RUSTFLAGS", rustflags.encode()?);
     }
 
-    let python_interpreter = if standalone_with_pyo3 {
+    let python_interpreter = if pyo3_without_libpython {
         python_interpreter.or_else(|| context.python.interpreter.first())
     } else {
         python_interpreter
@@ -1431,11 +1436,14 @@ mod tests {
             let mode = env.get(OsStr::new("PYO3_BUILD_EXTENSION_MODULE"));
             if selected.target.name == "runner" {
                 assert_eq!(mode, Some(&None));
-            } else if selected.target.is_bin() {
-                assert_eq!(mode, Some(&Some(OsStr::new("1"))));
             } else {
-                assert!(cmd.get_args().any(|arg| arg == "--lib"));
-                assert_eq!(mode, None);
+                // Python loads a CFFI or UniFFI library, so its PyO3 must
+                // not link libpython.
+                assert_eq!(mode, Some(&Some(OsStr::new("1"))));
+                assert_eq!(
+                    cmd.get_args().any(|arg| arg == "--lib"),
+                    !selected.target.is_bin()
+                );
             }
         }
     }
